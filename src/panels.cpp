@@ -1,0 +1,666 @@
+#include "browser.hpp"
+#include "chrome.hpp"
+#include <knownfolders.h>
+#include <algorithm>
+#include <charconv>
+#include <cwchar>
+#include <cwctype>
+
+namespace still {
+namespace {
+constexpr UINT_PTR DashboardTimer = 3;
+std::wstring permission_type(int kind) {
+    switch (static_cast<COREWEBVIEW2_PERMISSION_KIND>(kind)) {
+    case COREWEBVIEW2_PERMISSION_KIND_MICROPHONE: return L"Microphone";
+    case COREWEBVIEW2_PERMISSION_KIND_CAMERA: return L"Camera";
+    case COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION: return L"Location";
+    case COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS: return L"Notifications";
+    case COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ: return L"Read clipboard";
+    case COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS: return L"Sensors";
+    case COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS: return L"Multiple automatic downloads";
+    case COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE: return L"File access";
+    default: return L"Website capability";
+    }
+}
+std::wstring decimal(double value, const wchar_t* format) {
+    wchar_t text[48]{};
+    swprintf(text, std::size(text), format, value);
+    return text;
+}
+std::optional<int> number(HWND owner, const wchar_t* title, const wchar_t* label, int initial, int maximum) {
+    auto answer = edit_dialog(owner, title, label, std::to_wstring(initial), 7);
+    if (!answer) return {};
+    if (!answer->empty() && std::all_of(answer->begin(), answer->end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
+        const int value = std::stoi(*answer);
+        if (value <= maximum) return value;
+    }
+    MessageBoxW(owner, (L"Enter a whole number from 0 to " + std::to_wstring(maximum) + L".").c_str(),
+        title, MB_OK | MB_ICONINFORMATION);
+    return {};
+}
+void reveal(HWND parent, const fs::path& path) {
+    if (!fs::exists(path)) return;
+    PIDLIST_ABSOLUTE item{};
+    if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &item, 0, nullptr)) && item) {
+        SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+        CoTaskMemFree(item);
+    } else ShellExecuteW(parent, L"open", path.parent_path().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+}
+
+void Browser::command(int choice) {
+    if (!choice || closing_) return;
+    if (choice >= PanelSecondary) { panel_action(size_t(choice - PanelSecondary), true); return; }
+    if (choice >= PanelRow) { panel_action(size_t(choice - PanelRow), false); return; }
+    if (choice >= TabMenu) { show_menu(choice, chrome_->anchor(SelectTab + choice - TabMenu)); return; }
+    if (choice >= TabClose) { close_tab(size_t(choice - TabClose)); return; }
+    if (choice >= SelectTab) { select_tab(size_t(choice - SelectTab)); return; }
+    if (choice >= OpenPinned) {
+        int offset = choice - OpenPinned;
+        for (const auto& site : bookmarks_) {
+            if (!(site.detail & bookmark_pinned) || offset-- != 0) continue;
+            const auto existing = std::find_if(tabs_.begin(), tabs_.end(), [&](const Tab& tab) { return tab.url == site.url; });
+            if (existing != tabs_.end()) select_tab(size_t(existing - tabs_.begin()));
+            else new_tab(site.url);
+            break;
+        }
+        return;
+    }
+    auto* item = selected();
+    switch (choice) {
+    case Back:
+        if (panel_ != Panel::None) set_panel(Panel::None);
+        else if (item && item->view) item->view->GoBack();
+        break;
+    case Forward: if (item && item->view) item->view->GoForward(); break;
+    case Reload:
+        if (item && item->view && panel_ == Panel::None) item->view->Reload();
+        else if (item && !item->view) command(RetryEngine);
+        else refresh_panel();
+        break;
+    case Stop: if (item && item->view) item->view->Stop(); break;
+    case NewTab: new_tab(); break;
+    case CloseTab: close_tab(selected_index()); break;
+    case ReopenTab:
+        if (!closed_tabs_.empty()) {
+            auto reopened = std::move(closed_tabs_.back());
+            closed_tabs_.pop_back();
+            if (auto* tab = new_tab(std::move(reopened.url))) {
+                tab->keep_awake = (reopened.detail & session_keep_awake) != 0;
+                tab->pinned = (reopened.detail & session_pinned) != 0;
+            }
+        }
+        break;
+    case NextTab: if (tabs_.size() > 1) select_tab((selected_index() + 1) % tabs_.size()); break;
+    case PreviousTab: if (tabs_.size() > 1) select_tab((selected_index() + tabs_.size() - 1) % tabs_.size()); break;
+    case FocusAddress:
+        if (fullscreen_) full_screen(false);
+        SetFocus(address_);
+        SendMessageW(address_, EM_SETSEL, 0, -1);
+        break;
+    case CycleFocus:
+        if (GetFocus() == address_) {
+            SetFocus(window_);
+            chrome_->advance_focus(false, true);
+        } else if (GetFocus() == window_ && chrome_->focused_command()) {
+            chrome_->clear_focus();
+            focus_web();
+        } else command(FocusAddress);
+        break;
+    case ToggleSidebar:
+        if (chrome_->compact()) { show_menu(AllTabs, chrome_->anchor(ToggleSidebar)); break; }
+        prefs_.sidebar_collapsed = !prefs_.sidebar_collapsed;
+        save_preferences();
+        refresh(true);
+        break;
+    case ToggleTabLayout:
+        prefs_.horizontal_tabs = !prefs_.horizontal_tabs;
+        save_preferences();
+        if (panel_ == Panel::Settings) refresh_panel();
+        refresh(true);
+        break;
+    case ToggleMica:
+        prefs_.mica = !prefs_.mica;
+        save_preferences();
+        sync_theme();
+        break;
+    case TogglePinTab: {
+        auto* tab = menu_tab_ >= 0 && size_t(menu_tab_) < tabs_.size() ? &tabs_[size_t(menu_tab_)] : item;
+        if (tab) { tab->pinned = !tab->pinned; chrome_->reveal_active_tab(); mark_changed(); refresh(); }
+        break;
+    }
+    case TogglePinSite: {
+        auto* tab = menu_tab_ >= 0 && size_t(menu_tab_) < tabs_.size() ? &tabs_[size_t(menu_tab_)] : item;
+        if (launch_.private_mode || !tab || !web_url(tab->url)) break;
+        auto found = std::find_if(bookmarks_.begin(), bookmarks_.end(), [tab](const auto& row) { return row.url == tab->url; });
+        if (found == bookmarks_.end()) found = bookmarks_.insert(bookmarks_.begin(), {tab->url, tab->title, 0});
+        found->detail ^= bookmark_pinned;
+        if (store_) store_->put(Collection::Bookmarks, *found);
+        if (panel_ == Panel::Bookmarks) refresh_panel();
+        refresh();
+        break;
+    }
+    case FocusMenu:
+    case Menu:
+    case AllTabs:
+        show_menu(choice, chrome_->anchor(choice == FocusMenu ? Menu : choice));
+        break;
+    case FocusTabMenu: {
+        const int control = chrome_->focused_command();
+        const auto index = GetFocus() == window_ && control >= SelectTab && control < TabMenu
+            ? size_t(control - (control >= TabClose ? TabClose : SelectTab)) : selected_index();
+        show_menu(TabMenu + int(index), chrome_->anchor(SelectTab + int(index)));
+        break;
+    }
+    case AddressGo: navigate(address_to_url(window_text(address_), prefs_.search)); break;
+    case ToggleBookmark:
+        if (!item || launch_.private_mode || !web_url(item->url)) break;
+        if (auto found = std::find_if(bookmarks_.begin(), bookmarks_.end(),
+            [item](const auto& row) { return row.url == item->url; }); found != bookmarks_.end()) {
+            if (store_) store_->erase(Collection::Bookmarks, found->url);
+            bookmarks_.erase(found);
+            status(L"Bookmark removed");
+        } else {
+            Record row{item->url, item->title};
+            if (store_) store_->put(Collection::Bookmarks, row);
+            bookmarks_.insert(bookmarks_.begin(), std::move(row));
+            status(L"Bookmark saved");
+        }
+        if (panel_ == Panel::Bookmarks) refresh_panel();
+        break;
+    case PrivateWindow: spawn_private(); break;
+    case ShowFind: show_find(); break;
+    case FindNext: find_step(1); break;
+    case FindPrevious: find_step(-1); break;
+    case HideFind:
+        if (find_visible_) { hide_find(); focus_web(); }
+        else if (panel_ != Panel::None) set_panel(Panel::None);
+        else if (fullscreen_) full_screen(false);
+        else if (address_focus_) { sync_address(true); focus_web(); }
+        break;
+    case ShowBookmarks: set_panel(Panel::Bookmarks); break;
+    case ShowHistory: set_panel(Panel::History); break;
+    case ShowDownloads: set_panel(Panel::Downloads); break;
+    case ShowPermissions: set_panel(Panel::Permissions); break;
+    case ShowSettings: set_panel(Panel::Settings); break;
+    case ShowPerformance: set_panel(Panel::Performance); break;
+    case ClosePanel: set_panel(Panel::None); break;
+    case ToggleGaming:
+        manual_gaming_ = !manual_gaming_;
+        update_gaming();
+        break;
+    case SetGamingLevel:
+        prefs_.gaming_level = (prefs_.gaming_level + 1) % 3;
+        save_preferences();
+        manage_timer();
+        refresh();
+        break;
+    case TogglePrewarm:
+        prefs_.prewarm = !prefs_.prewarm;
+        save_preferences();
+        refresh();
+        break;
+    case EditGameList:
+        if (auto value = edit_dialog(window_, L"Automatic Gaming Mode",
+            L"Enter executable names separated by commas, such as Game.exe. Clear to turn off.",
+            prefs_.game_executables, 260)) {
+            prefs_.game_executables = *value;
+            save_preferences();
+            watch_games();
+            refresh();
+        }
+        break;
+    case RetryEngine:
+        if (item) item->failed = false;
+        if (!environment_) engine_attempt_ = 0;
+        if (item) load_tab(*item);
+        refresh(true);
+        break;
+    case KeepAwake:
+        if (menu_tab_ < 0 || size_t(menu_tab_) >= tabs_.size()) break;
+        {
+            auto& tab = tabs_[size_t(menu_tab_)];
+            tab.keep_awake = !tab.keep_awake;
+            if (tab.keep_awake && (tab.state == ResourceState::Suspended || tab.sleep_pending)) resume(tab);
+            mark_changed();
+            manage_timer();
+        }
+        refresh();
+        break;
+    case ReleaseInactive: release_inactive(true); break;
+    case Exit: PostMessageW(window_, WM_CLOSE, 0, 0); break;
+    case ToggleTheme:
+        if (launch_.private_mode) break;
+        prefs_.theme = (prefs_.theme + 1) % 3;
+        save_preferences();
+        sync_theme();
+        break;
+    case SetBudget:
+        if (auto answer = number(window_, L"Memory target", L"Whole MiB of private commit. Enter 0 to turn off the target.",
+            prefs_.memory_mib, 16384)) {
+            prefs_.memory_mib = *answer;
+            save_preferences();
+            manage_timer();
+            refresh();
+        }
+        break;
+    case SetSleep:
+        if (auto answer = number(window_, L"Inactive tabs", L"Minutes before eligible tabs can sleep. Enter 0 to turn off idle sleep.",
+            prefs_.sleep_minutes, 120)) {
+            prefs_.sleep_minutes = *answer;
+            save_preferences();
+            manage_timer();
+            refresh();
+        }
+        break;
+    case ToggleBlockers:
+        prefs_.blockers = !prefs_.blockers;
+        save_preferences();
+        status(L"Reload pages to apply the tracker setting");
+        break;
+    case ToggleRestore:
+        if (launch_.private_mode) break;
+        prefs_.restore = !prefs_.restore;
+        save_preferences();
+        save_session();
+        refresh();
+        break;
+    case SearchEngine: {
+        enum { Google = 1, DuckDuckGo, Bing, Brave, Custom };
+        HMENU popup = CreatePopupMenu();
+        const std::pair<int, const wchar_t*> engines[] = {{Google, L"Google"}, {DuckDuckGo, L"DuckDuckGo"},
+            {Bing, L"Bing"}, {Brave, L"Brave Search"}, {Custom, L"Custom URL…"}};
+        for (const auto& [id, name] : engines) AppendMenuW(popup, MF_STRING, UINT_PTR(id), name);
+        POINT pt{};
+        GetCursorPos(&pt);
+        int selection = int(TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, window_, nullptr));
+        DestroyMenu(popup);
+        if (selection == Custom) { command(EditCustomSearch); break; }
+        const wchar_t* urls[]{nullptr, L"https://www.google.com/search?q=%s", L"https://duckduckgo.com/?q=%s",
+            L"https://www.bing.com/search?q=%s", L"https://search.brave.com/search?q=%s"};
+        if (selection >= Google && selection <= Brave) {
+            prefs_.search = urls[selection];
+            save_preferences();
+            refresh(true);
+        }
+        break;
+    }
+    case EditCustomSearch:
+        if (auto answer = edit_dialog(window_, L"Custom search engine",
+            L"HTTPS search URL with %s where the search terms go.", prefs_.search, 2048)) {
+            if (!valid_search(*answer)) { status(L"Use a valid HTTPS URL with one %s placeholder"); break; }
+            prefs_.search = std::move(*answer);
+            save_preferences();
+            refresh();
+        }
+        break;
+    case ClearList:
+        if (panel_ == Panel::History && store_ &&
+            MessageBoxW(window_, L"Clear Still's browsing history?", L"Still", MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+            store_->clear(Collection::History);
+            refresh_panel();
+        }
+        break;
+    case DownloadFolder: {
+        const auto directory = known_folder(FOLDERID_Downloads);
+        if (!directory.empty()) ShellExecuteW(window_, L"open", directory.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    }
+    case ShowStatus:
+        if (item && web_url(item->url)) {
+            const auto origin = web_origin(item->url);
+            const auto message = origin + (origin.starts_with(L"https://") ? L"\n\nHTTPS address"
+                : L"\n\nHTTP address · connection can be read or modified in transit");
+            MessageBoxW(window_, message.c_str(), L"Page address · Still", MB_OK | MB_ICONINFORMATION);
+        }
+        break;
+    }
+}
+
+void Browser::mouse_menu(int choice, POINT pt) { show_menu(choice, pt); }
+void Browser::show_menu(int choice, POINT pt) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    auto add = [&](int id, const wchar_t* title, UINT flags = 0) {
+        AppendMenuW(menu, MF_STRING | flags, UINT_PTR(id), title);
+    };
+    auto separator = [&] { AppendMenuW(menu, MF_SEPARATOR, 0, nullptr); };
+    if (choice == AllTabs) {
+        for (size_t i = 0; i < tabs_.size(); ++i) {
+            auto title = tabs_[i].title;
+            if (title.size() > 64) title = title.substr(0, 63) + L"…";
+            std::wstring safe;
+            for (auto c : title) { if (c == L'&') safe.push_back(c); safe.push_back(c); }
+            add(SelectTab + int(i), safe.c_str(), i == selected_index() ? MF_CHECKED : 0);
+        }
+        int pinned{};
+        for (const auto& site : bookmarks_) if ((site.detail & bookmark_pinned) && pinned < 16) {
+            if (!pinned) separator();
+            auto label = L"Pinned: " + (site.label.empty() ? web_origin(site.url) : site.label);
+            for (size_t i = 0; (i = label.find(L'&', i)) != std::wstring::npos; i += 2) label.insert(i,1,L'&');
+            add(OpenPinned + pinned++, label.c_str());
+        }
+    } else if (choice >= TabMenu && size_t(choice - TabMenu) < tabs_.size()) {
+        menu_tab_ = choice - TabMenu;
+        const auto& tab = tabs_[size_t(menu_tab_)];
+        add(TogglePinTab, tab.pinned ? L"Unpin tab" : L"Pin tab");
+        if (!launch_.private_mode && web_url(tab.url)) {
+            const bool pinned = std::any_of(bookmarks_.begin(), bookmarks_.end(), [&](const Record& row) {
+                return row.url == tab.url && (row.detail & bookmark_pinned);
+            });
+            add(TogglePinSite, pinned ? L"Unpin website" : L"Pin website");
+        }
+        add(KeepAwake, L"Keep tab awake", tab.keep_awake ? MF_CHECKED : 0);
+        add(TabClose + menu_tab_, L"Close tab");
+    } else {
+        add(NewTab, L"New tab\tCtrl+T");
+        add(PrivateWindow, L"New private window\tCtrl+Shift+N");
+        add(ReopenTab, L"Reopen closed tab\tCtrl+Shift+T", closed_tabs_.empty() ? MF_GRAYED : 0);
+        separator();
+        add(AllTabs, L"All tabs");
+        add(ShowBookmarks, L"Bookmarks\tCtrl+Shift+B", launch_.private_mode ? MF_GRAYED : 0);
+        add(ShowHistory, L"History\tCtrl+H", launch_.private_mode ? MF_GRAYED : 0);
+        add(ShowDownloads, L"Downloads\tCtrl+J");
+        add(ShowPermissions, L"Site permissions");
+        add(ShowFind, L"Find in page\tCtrl+F");
+        separator();
+        add(ToggleTabLayout, prefs_.horizontal_tabs ? L"Vertical tabs" : L"Horizontal tabs");
+        if (!prefs_.horizontal_tabs) add(ToggleSidebar, chrome_->compact() ? L"Show tabs" :
+            prefs_.sidebar_collapsed ? L"Show sidebar" : L"Hide sidebar");
+        add(ToggleGaming, L"Gaming Mode", gaming_ ? MF_CHECKED : 0);
+        add(ShowPerformance, L"Performance\tCtrl+Shift+P");
+        add(ShowSettings, L"Settings");
+        separator();
+        add(Exit, L"Exit\tAlt+F4");
+    }
+    int action = int(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN, pt.x, pt.y,
+        0, window_, nullptr));
+    DestroyMenu(menu);
+    command(action);
+    menu_tab_ = -1;
+}
+void Browser::set_panel(Panel panel) {
+    if (panel == panel_) return;
+    if (launch_.private_mode && (panel == Panel::Bookmarks || panel == Panel::History)) {
+        status(L"Private windows keep no bookmarks or browsing history");
+        return;
+    }
+    if (fullscreen_) full_screen(false);
+    hide_find();
+    if (panel_ == Panel::Performance) KillTimer(window_, DashboardTimer);
+    panel_ = panel;
+    panel_records_.clear();
+    if (panel_ == Panel::Performance) {
+        last_sample_ = {};
+        cpu_ = -1;
+        SetTimer(window_, DashboardTimer, 1800, nullptr);
+        request_sample(Sampling::Dashboard);
+    }
+    refresh_panel();
+    if (panel == Panel::None) focus_web();
+    else SetFocus(window_);
+    refresh(true);
+}
+void Browser::refresh_panel() {
+    if (panel_ == Panel::Downloads && !store_) panel_records_ = private_downloads_;
+    if (store_ && panel_ == Panel::Downloads) store_->list(Collection::Downloads);
+    if (store_ && panel_ == Panel::History) store_->list(Collection::History);
+    refresh();
+}
+void Browser::panel_action(size_t index, bool secondary) {
+    const auto collection = panel_;
+    auto* records = &panel_records_;
+    if (collection == Panel::Bookmarks) records = &bookmarks_;
+    if (collection == Panel::Permissions) records = &permissions_;
+    if (index >= records->size()) return;
+    const auto row = (*records)[index];
+    switch (collection) {
+    case Panel::Bookmarks:
+    case Panel::History:
+        if (secondary) {
+            if (store_) store_->erase(collection == Panel::Bookmarks ? Collection::Bookmarks : Collection::History, row.url);
+            records->erase(records->begin() + static_cast<ptrdiff_t>(index));
+            refresh_panel();
+        } else navigate(row.url);
+        break;
+    case Panel::Permissions:
+        if (secondary) {
+            if (store_) store_->erase(Collection::Permissions, row.url, row.detail);
+            records->erase(records->begin() + static_cast<ptrdiff_t>(index));
+            // A renderer can cache a permission decision for the current document.
+            status(L"Permission reset. Reload open pages from this site.");
+        }
+        break;
+    case Panel::Downloads:
+        if (secondary) {
+            auto found = std::find_if(downloads_.begin(), downloads_.end(), [&](const Download& item) { return row.url == item.path; });
+            if (found != downloads_.end()) { auto op = found->operation; op->Cancel(); }
+            else {
+                if (store_) store_->erase(Collection::Downloads, row.url);
+                else std::erase_if(private_downloads_, [&](const Record& record) { return record.url == row.url; });
+                records->erase(records->begin() + static_cast<ptrdiff_t>(index));
+                refresh_panel();
+            }
+        } else {
+            std::error_code error;
+            if (row.detail == int(COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) && fs::exists(row.url, error))
+                reveal(window_, row.url);
+            else status(L"Download file isn't available to show");
+        }
+        break;
+    default: break;
+    }
+}
+
+std::vector<Row> Browser::rows() {
+    using enum Panel;
+    if (panel_ == Settings) {
+        const wchar_t* themes[]{L"System", L"Light", L"Dark"};
+        const wchar_t* gaming_levels[]{L"Gentle", L"Balanced", L"Aggressive"};
+        auto search = prefs_.search;
+        if (const auto token = search.find(L"%s"); token != std::wstring::npos) search.replace(token, 2, L"search");
+        return {
+            {L"Appearance", L"Browser theme and website color preference", launch_.private_mode ? L"Dark" : themes[prefs_.theme],
+                launch_.private_mode ? 0 : ToggleTheme},
+            {L"Tab layout", L"Place tabs in the sidebar or above the toolbar", prefs_.horizontal_tabs ? L"Horizontal" : L"Vertical", ToggleTabLayout},
+            {L"Mica", L"Use the Windows title bar material when available", prefs_.mica ? L"On" : L"Off", ToggleMica},
+            {L"Search engine", web_origin(search), L"Change", SearchEngine},
+            {L"Tracker and ad blocking", L"Block requests to common third-party advertising hosts",
+                prefs_.blockers ? L"On" : L"Off", ToggleBlockers},
+            {L"Restore session", L"Reopen the selected page. Other tabs load when selected.",
+                launch_.private_mode ? L"Private" : (prefs_.restore ? L"On" : L"Off"),
+                launch_.private_mode ? 0 : ToggleRestore},
+            {L"Memory target", L"Best-effort private commit across Still and its web processes",
+                prefs_.memory_mib ? std::to_wstring(prefs_.memory_mib) + L" MiB" : L"Off", SetBudget},
+            {L"Inactive tab sleep", L"Delay before eligible background pages can be suspended",
+                prefs_.sleep_minutes ? std::to_wstring(prefs_.sleep_minutes) + L" min" : L"Off", SetSleep},
+            {L"Gaming Mode memory saving", L"Choose how soon eligible inactive tabs sleep and unload.",
+                gaming_levels[prefs_.gaming_level], SetGamingLevel},
+            {L"Automatic Gaming Mode", L"Activate for listed game executables while they are in the foreground.",
+                prefs_.game_executables.empty() ? L"Off" : L"Configured", EditGameList},
+            {L"Prepare the web engine while typing", L"Start WebView2 after an address entry pause when memory allows.",
+                prefs_.prewarm ? L"On" : L"Off", TogglePrewarm}
+        };
+    }
+    if (panel_ == Performance) {
+        size_t active{}, asleep{}, unloaded{}, native{}, starting{}, protected_count{};
+        for (auto& item : tabs_) {
+            if (item.keep_awake || item.protected_document || tab_downloading(item.key.id)) ++protected_count;
+            switch (item.state) {
+            case ResourceState::Active: ++active; break;
+            case ResourceState::Suspended: ++asleep; break;
+            case ResourceState::Unloaded: ++unloaded; break;
+            case ResourceState::Native: ++native; break;
+            case ResourceState::Starting: ++starting; break;
+            }
+        }
+        const bool sampled = last_sample_.time != Clock::time_point{};
+        const auto sampling = sampled ? std::to_wstring(last_sample_.processes.size()) + L" readable processes" : L"Sampling…";
+        std::wstring reclaim = L"Awaiting an unload";
+        if (reclaimed_) reclaim = (*reclaimed_ < 0 ? L"−" : L"+") + mib(uint64_t(std::abs(*reclaimed_)));
+        return {
+            {L"Private commit", sampling, sampled ? mib(last_sample_.private_commit) : L"—"},
+            {L"Working set", L"Summed across processes · shared pages may be counted twice",
+                sampled ? mib(last_sample_.working) : L"—"},
+            {L"CPU utilization", L"Share of total logical CPU capacity", cpu_ < 0 ? L"—" : decimal(cpu_, L"%.2f%%")},
+            {L"Startup", L"Native window / first web controller ready", decimal(visible_ms_, L"%.0f ms") + L" / " +
+                (ready_ms_ > 0 ? decimal(ready_ms_, L"%.0f ms") : L"—")},
+            {L"Tab resources", std::to_wstring(native) + L" native · " + std::to_wstring(protected_count) +
+                L" protected · " + std::to_wstring(starting) + L" starting",
+                std::to_wstring(active) + L" live · " + std::to_wstring(asleep) + L" asleep · " + std::to_wstring(unloaded) + L" unloaded"},
+            {L"Memory reclaimed", reclaimed_tabs_ ? std::to_wstring(reclaimed_tabs_) + L" in last unload batch · observed private commit delta" :
+                L"Process-level measurement after eligible tabs unload", reclaim},
+            {L"Process attribution", L"Still + this profile's WebView2 processes. Renderers can be shared between tabs.",
+                last_sample_.missed ? std::to_wstring(last_sample_.missed) + L" unreadable" : L""},
+            {L"Gaming Mode", L"Adjusts inactive tab policy inside Still",
+                detected_game_ && !manual_gaming_ ? L"Automatic" : (gaming_ ? L"On" : L"Off"), ToggleGaming},
+            {L"Release inactive tabs", L"Unload safely suspended tabs and check eligible live tabs", L"Release", ReleaseInactive}
+        };
+    }
+    auto* records = &panel_records_;
+    if (panel_ == Bookmarks) records = &bookmarks_;
+    if (panel_ == Permissions) records = &permissions_;
+    if (panel_ == None) return {};
+    std::vector<Row> list;
+    if (panel_ == History && !records->empty())
+        list.push_back({L"Clear history", L"Remove entries from the browsing history list", L"Clear", ClearList});
+    if (panel_ == Downloads)
+        list.push_back({L"Downloads folder", L"View downloaded files in Windows Explorer", L"Open", DownloadFolder});
+    for (size_t i = 0; i < records->size() && i < 300; ++i) {
+        const auto& record = (*records)[i];
+        auto command = PanelRow + int(i);
+        if (panel_ == Permissions) {
+            list.push_back({record.url, permission_type(record.detail), record.label, command, true});
+        } else if (panel_ == Downloads) {
+            const wchar_t* state = L"Interrupted";
+            if (record.detail == int(COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED)) state = L"Completed";
+            else if (record.detail == int(COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS)) state = L"In progress";
+            list.push_back({record.label, record.url, state, command, true});
+        } else list.push_back({record.label.empty() ? record.url : record.label, record.url, L"", command, true});
+    }
+    if (records->empty()) {
+        switch (panel_) {
+        case Bookmarks: list.push_back({L"No bookmarks", L"Use Ctrl+D or the star next to the address bar."}); break;
+        case History: list.push_back({L"No browsing history", L"Visited pages appear here."}); break;
+        case Downloads: list.push_back({L"No downloads", L"Downloads from this window appear here as they start."}); break;
+        case Permissions: list.push_back({L"No saved site decisions", L"Permission decisions you choose to remember appear here."}); break;
+        default: break;
+        }
+    }
+    return list;
+}
+ChromeModel Browser::model() {
+    ChromeModel m;
+    m.dark = dark_;
+    m.private_mode = launch_.private_mode;
+    m.gaming = gaming_;
+    m.panel = panel_;
+    m.find = find_visible_;
+    m.find_count = find_count_;
+    m.active_index = selected_index();
+    m.address_focus = address_focus_;
+    m.status = status_;
+    if (storage_failed_ && m.status.empty()) m.status = L"Local storage unavailable";
+    for (const auto& item : tabs_)
+        m.tabs.push_back({item.title, item.state, item.key.id == active_id_, item.pinned, item.loading});
+    if (!launch_.private_mode) {
+        for (const auto& site : bookmarks_) {
+            if (site.detail & bookmark_pinned) m.pinned_sites.push_back(site.label.empty() ? web_origin(site.url) : site.label);
+            if (m.pinned_sites.size() == 4) break;
+        }
+    }
+    if (auto* item = selected()) {
+        m.stop = item->loading;
+        m.engine_failed = engine_failed_ || item->failed;
+        m.back = item->back;
+        m.forward = item->forward;
+        m.bookmarked = std::any_of(bookmarks_.begin(), bookmarks_.end(), [&](const Record& row) { return row.url == item->url; });
+        m.pinned_site = std::any_of(bookmarks_.begin(), bookmarks_.end(), [&](const Record& row) {
+            return row.url == item->url && (row.detail & bookmark_pinned);
+        });
+        m.https = item->url.starts_with(L"https://");
+        m.drawing_home = item->url == L"about:blank" || !item->controller || item->failed;
+    }
+    switch (panel_) {
+    case Panel::None: break;
+    case Panel::History: m.header = L"History"; m.subheading = L"Recently visited pages"; break;
+    case Panel::Bookmarks: m.header = L"Bookmarks"; m.subheading = L"Pages you saved to come back to"; break;
+    case Panel::Settings: m.header = L"Settings"; m.subheading = L"Customize browsing, startup and background tabs"; break;
+    case Panel::Permissions: m.header = L"Site permissions"; m.subheading = L"Allow and block decisions by website"; break;
+    case Panel::Downloads: m.header = L"Downloads"; m.subheading = L"Download activity and saved files"; break;
+    case Panel::Performance: m.header = L"Performance"; m.subheading = L"Live measurements for this browser profile"; break;
+    }
+    if (panel_ != Panel::None) m.rows = rows();
+    return m;
+}
+
+void Browser::show_find() {
+    auto* item = selected();
+    if (!item || !item->view || item->url == L"about:blank") return;
+    set_panel(Panel::None);
+    auto view = item->view.as<ICoreWebView2_28>();
+    if (!view || FAILED(view->get_Find(find_.put())) || !find_) {
+        status(L"Find in page requires an updated WebView2 Runtime");
+        return;
+    }
+    if (!find_visible_) {
+        EventRegistrationToken token{};
+        auto count = callback<ICoreWebView2FindMatchCountChangedEventHandler>(
+            [this, weak = guard()](ICoreWebView2Find*, IUnknown*) { if (live(weak)) update_find_count(); });
+        auto index = callback<ICoreWebView2FindActiveMatchIndexChangedEventHandler>(
+            [this, weak = guard()](ICoreWebView2Find*, IUnknown*) { if (live(weak)) update_find_count(); });
+        find_->add_MatchCountChanged(count.get(), &token);
+        match_token_ = token;
+        token = {};
+        find_->add_ActiveMatchIndexChanged(index.get(), &token);
+        find_token_ = token;
+    }
+    find_visible_ = true;
+    find_count_.clear();
+    refresh(true);
+    SetFocus(find_edit_);
+    SendMessageW(find_edit_, EM_SETSEL, 0, -1);
+    find_step(0);
+}
+void Browser::hide_find() {
+    if (find_) {
+        find_->remove_MatchCountChanged(match_token_);
+        find_->remove_ActiveMatchIndexChanged(find_token_);
+        find_->Stop();
+        find_.reset();
+    }
+    if (find_visible_) {
+        find_visible_ = false;
+        find_count_.clear();
+        refresh(true);
+    }
+}
+void Browser::find_step(int step) {
+    if (!find_visible_ || !find_) {
+        if (step != 0) show_find();
+        return;
+    }
+    if (step == 1) { find_->FindNext(); return; }
+    if (step == -1) { find_->FindPrevious(); return; }
+    auto term = window_text(find_edit_);
+    if (term.empty()) { find_->Stop(); find_count_.clear(); refresh(); return; }
+    auto environment = environment_.as<ICoreWebView2Environment15>();
+    Com<ICoreWebView2FindOptions> options;
+    if (!environment || FAILED(environment->CreateFindOptions(options.put())) || !options) return;
+    options->put_FindTerm(term.c_str());
+    options->put_SuppressDefaultFindDialog(TRUE);
+    auto finished = callback<ICoreWebView2FindStartCompletedHandler>(
+        [this, weak = guard()](HRESULT result) { if (live(weak) && SUCCEEDED(result)) update_find_count(); });
+    find_->Start(options.get(), finished.get());
+}
+void Browser::update_find_count() {
+    if (!find_ || !find_visible_) return;
+    INT32 count{}, index{};
+    find_->get_MatchCount(&count);
+    find_->get_ActiveMatchIndex(&index);
+    if (!launch_.metrics.empty() && count >= 0)
+        SetPropW(window_, L"Still.FindMatches", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(count)));
+    find_count_ = count > 0 ? std::to_wstring(std::max(0, index) + 1) + L" / " + std::to_wstring(count) : L"0 matches";
+    refresh();
+}
+} // namespace still
