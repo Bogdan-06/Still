@@ -21,6 +21,32 @@ std::shared_ptr<PromptDeferral> defer_prompt(Event* event) {
     if (FAILED(event->GetDeferral(deferred->value.put())) || !deferred->value) return {};
     return deferred;
 }
+constexpr auto store_listing_click = LR"JS(
+(() => {
+  if (window !== window.top || location.origin !== "https://chromewebstore.google.com") return;
+  const send = window.chrome?.webview?.postMessage.bind(window.chrome.webview);
+  if (!send) return;
+
+  window.addEventListener("click", event => {
+    if (!event.isTrusted || event.button !== 0 ||
+        !/^\/detail\/(?:[^/]+\/)?[a-p]{32}\/?$/.test(location.pathname)) return;
+    const button = event.composedPath().find(node => node instanceof HTMLButtonElement);
+    if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") return;
+
+    // Use the store's action marker so translated install labels work as well.
+    const marked = button.matches('button[jsname="wQO0od"]') &&
+      button.closest('[jscontroller="ri2s0b"]');
+    const label = (button.getAttribute("aria-label") || button.textContent).trim().replace(/\s+/g, " ");
+    const labeled = /^add to chrome$/i.test(label) && button.closest("section")?.querySelector("h1");
+    if (!marked && !labeled) return;
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    send("still.install-store-listing");
+  }, {capture: true});
+})();
+)JS";
+
 constexpr std::array tracker_domains{
     L"doubleclick.net", L"googlesyndication.com", L"googleadservices.com",
     L"adnxs.com", L"scorecardresearch.com", L"adsrvr.org",
@@ -304,7 +330,9 @@ void Browser::configure_view(Tab& item) {
         [weak = guard(), start](HRESULT result, LPCWSTR) {
             if (live(weak)) start(SUCCEEDED(result));
         });
-    if (FAILED(item.view->AddScriptToExecuteOnDocumentCreated(sleep_guard, guard_installed.get()))) start(false);
+    auto script = std::wstring(sleep_guard);
+    if (!launch_.private_mode) script += store_listing_click;
+    if (FAILED(item.view->AddScriptToExecuteOnDocumentCreated(script.c_str(), guard_installed.get()))) start(false);
 }
 void Browser::deliver_popup(Tab& item) {
     item.popup->put_NewWindow(item.view.get());
@@ -540,19 +568,32 @@ void Browser::register_events(Tab& item) {
         });
         v27->add_ScreenCaptureStarting(capture.get(), &token);
     }
-    auto prevent = callback<ICoreWebView2WebMessageReceivedEventHandler>(
+    auto messages = callback<ICoreWebView2WebMessageReceivedEventHandler>(
         [this, weak, key](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) {
             if (!live(weak)) return;
             LPWSTR raw{};
-            if (SUCCEEDED(args->TryGetWebMessageAsString(&raw)) && take(raw) == L"still.protect") {
-                if (auto* item = tab(key)) {
-                    item->protected_document = true;
-                    if (item->sleep_pending || item->state == ResourceState::Suspended) resume(*item);
-                    manage_timer();
-                }
+            if (FAILED(args->TryGetWebMessageAsString(&raw))) return;
+            const auto message = take(std::exchange(raw, nullptr));
+            auto* item = tab(key);
+            if (!item) return;
+            if (message == L"still.protect") {
+                item->protected_document = true;
+                if (item->sleep_pending || item->state == ResourceState::Suspended) resume(*item);
+                manage_timer();
+                return;
             }
+            if (message != L"still.install-store-listing" || launch_.private_mode || key.id != active_id_ ||
+                FAILED(args->get_Source(&raw))) return;
+            const auto id = chrome_store_listing_id(take(raw));
+            if (id.empty() || chrome_store_listing_id(item->url) != id) return;
+            post([this, key, navigation = item->navigation, id] {
+                const auto* current = tab(key);
+                if (current && current->view && key.id == active_id_ && current->navigation == navigation &&
+                    chrome_store_listing_id(view_source(current->view.get())) == id)
+                    command(AddListingExtension);
+            });
         });
-    view->add_WebMessageReceived(prevent.get(), &token);
+    view->add_WebMessageReceived(messages.get(), &token);
     if (auto v8 = view.as<ICoreWebView2_8>()) {
         auto audio = callback<ICoreWebView2IsDocumentPlayingAudioChangedEventHandler>(
             [this, weak, key](ICoreWebView2* sender, IUnknown*) {

@@ -372,8 +372,7 @@ bool valid_chrome_store_id(std::wstring_view id) {
     return id.size() == 32 && std::all_of(id.begin(), id.end(), [](wchar_t c) { return c >= L'a' && c <= L'p'; });
 }
 
-namespace {
-std::wstring listing_id(std::wstring_view url) {
+std::wstring chrome_store_listing_id(std::wstring_view url) {
     constexpr std::wstring_view prefix = L"https://chromewebstore.google.com/detail/";
     if (!url.starts_with(prefix)) return {};
     auto path = url.substr(prefix.size());
@@ -385,6 +384,7 @@ std::wstring listing_id(std::wstring_view url) {
     return valid_chrome_store_id(path) ? std::wstring(path) : std::wstring{};
 }
 
+namespace {
 std::wstring decode_query_value(std::wstring_view encoded) {
     const auto hex = [](wchar_t ch) -> int {
         if (ch >= L'0' && ch <= L'9') return ch - L'0';
@@ -411,7 +411,7 @@ std::wstring decode_query_value(std::wstring_view encoded) {
 }
 
 std::wstring chrome_store_id(std::wstring_view url) {
-    if (auto direct = listing_id(url); !direct.empty()) return direct;
+    if (auto direct = chrome_store_listing_id(url); !direct.empty()) return direct;
     // The public store can show a regional Google consent page before opening the listing.
     constexpr std::wstring_view consent = L"https://consent.google.com/m?";
     if (!url.starts_with(consent) || url.size() > 32768) return {};
@@ -425,7 +425,7 @@ std::wstring chrome_store_id(std::wstring_view url) {
         if (parameter.starts_with(L"continue=")) {
             if (found) return {};
             found = true;
-            id = listing_id(decode_query_value(parameter.substr(9)));
+            id = chrome_store_listing_id(decode_query_value(parameter.substr(9)));
         }
         if (separator == std::wstring_view::npos) break;
         query.remove_prefix(separator + 1);

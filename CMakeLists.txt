@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(Still VERSION 0.3.8 LANGUAGES C CXX RC)
+project(Still VERSION 0.3.9 LANGUAGES C CXX RC)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Still targets 64-bit Windows.")
 endif()
