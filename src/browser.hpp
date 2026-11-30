@@ -16,6 +16,7 @@ inline constexpr UINT pressure_message = WM_APP + 6;
 inline constexpr UINT game_focus_message = WM_APP + 7;
 inline constexpr UINT_PTR chrome_motion_timer = 13;
 inline constexpr UINT_PTR store_extension_timer = 14;
+inline constexpr UINT_PTR update_check_timer = 15, update_poll_timer = 16;
 
 enum Command : int {
     Back = 100, Forward, Reload, Stop, NewTab, CloseTab, ReopenTab, NextTab, PreviousTab,
@@ -27,7 +28,8 @@ enum Command : int {
     EditCustomSearch, SetGamingLevel, TogglePrewarm, EditGameList,
     ToggleSidebar, ToggleTabLayout, ToggleMica, TogglePinTab, TogglePinSite, CycleFocus, FocusTabMenu,
     ImportPasswords, FillSavedLogin, SetDefaultBrowser, ShowExtensions, LoadExtension, InstallStoreExtension, BrowseExtensionStore,
-    OpenPinned = 500, SelectTab = 1000, TabClose = 1500, TabMenu = 2000, PanelRow = 3000,
+    FocusHomeSearch, HomeSearchGo, AddHomeShortcut, HomeSearchTab, OpenUpdateSettings, BrowserUpdate, AddListingExtension,
+    OpenHomeShortcut = 400, HomeShortcutMenu = 420, OpenPinned = 500, SelectTab = 1000, TabClose = 1500, TabMenu = 2000, PanelRow = 3000,
     PanelSecondary = 3500
 };
 enum class Panel { None, Bookmarks, History, Downloads, Permissions, Settings, Performance, Extensions };
@@ -36,6 +38,7 @@ enum class ResourceState { Native, Unloaded, Starting, Active, Suspended };
 struct Launch {
     fs::path directory, metrics;
     std::vector<std::wstring> urls;
+    std::wstring startup_notice, update_message;
     std::size_t background_views{2};
     bool private_mode{}, explicit_profile{};
 };
@@ -71,15 +74,20 @@ struct Row {
 struct ChromeModel {
     struct TabItem { std::wstring title; ResourceState state; bool selected, pinned, loading; };
     std::vector<TabItem> tabs;
-    std::vector<std::wstring> pinned_sites;
+    std::vector<std::wstring> pinned_sites, home_shortcuts;
     std::vector<Row> rows;
-    std::wstring header, subheading, status, find_count;
+    std::wstring header, subheading, status, find_count, store_detail, store_action;
+    int store_command{};
     bool dark{}, private_mode{}, gaming{}, bookmarked{}, back{}, forward{}, stop{},
-        engine_failed{}, drawing_home{}, find{}, address_focus{}, https{}, pinned_site{};
+        engine_failed{}, drawing_home{}, new_tab_page{}, can_add_home_shortcut{}, find{}, address_focus{}, https{}, pinned_site{}, update_pending{};
     size_t active_index{};
     Panel panel{};
 };
 class Chrome;
+class InlinePrompt;
+class Updates;
+struct PromptSpec;
+struct PromptResult;
 class Browser {
     enum class Sampling { Dashboard, Policy, Reclaimed };
     struct MetricMailbox {
@@ -102,8 +110,10 @@ class Browser {
     double visible_ms_{}, native_ready_ms_{}, first_chrome_paint_ms_{}, ready_ms_{};
     Clock::time_point engine_start_{};
     double environment_ms_{}, foreground_controller_ms_{}, first_navigation_ms_{};
-    HWND window_{}, address_{}, find_edit_{};
+    HWND window_{}, address_{}, find_edit_{}, home_edit_{};
     std::unique_ptr<Chrome> chrome_;
+    std::unique_ptr<InlinePrompt> prompt_;
+    std::unique_ptr<Updates> updates_;
     std::unique_ptr<Store> store_;
     std::optional<LoginRequest> login_request_;
     uint64_t next_login_request_{};
@@ -111,7 +121,7 @@ class Browser {
     Preferences prefs_;
     std::vector<Tab> tabs_;
     std::deque<Record> closed_tabs_;
-    std::vector<Record> bookmarks_, permissions_, panel_records_, private_downloads_;
+    std::vector<Record> bookmarks_, permissions_, panel_records_, private_downloads_, home_shortcuts_;
     std::vector<Download> downloads_;
     Module loader_;
     Com<ICoreWebView2Environment> environment_;
@@ -120,7 +130,7 @@ class Browser {
     Com<ICoreWebView2Profile7> extension_profile_;
     std::vector<Extension> extensions_;
     uint64_t extensions_generation_{};
-    bool extensions_busy_{}, extension_context_pending_{};
+    bool extensions_busy_{}, extension_context_pending_{}, listing_install_{}, listing_install_requested_{};
     std::wstring extension_status_, store_extension_id_;
     std::future<std::shared_ptr<StoreExtensionPackage>> store_extension_job_;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
@@ -190,6 +200,10 @@ private:
     void configure_view(Tab& tab);
     void refresh_extensions();
     void close_extensions();
+    std::wstring selected_store_id() const;
+    bool store_bar_visible() const;
+    bool extensions_context_active() const;
+    void install_listing_extension();
     void install_store_extension();
     void finish_store_download();
     void load_extension();
@@ -203,6 +217,9 @@ private:
     void configure_resources(Tab& tab);
     void register_events(Tab& tab);
     void on_permission(ViewKey key, ICoreWebView2PermissionRequestedEventArgs* args);
+    void on_script_dialog(ViewKey key, ICoreWebView2ScriptDialogOpeningEventArgs* args);
+    void on_http_auth(ViewKey key, ICoreWebView2BasicAuthenticationRequestedEventArgs* args);
+    void on_web_menu(ViewKey key, ICoreWebView2ContextMenuRequestedEventArgs* args);
     void on_download(ViewKey key, ICoreWebView2DownloadStartingEventArgs* args);
     void download_update(ICoreWebView2DownloadOperation* operation);
     void clean_downloads();
@@ -218,6 +235,18 @@ private:
     void load_tab(Tab& tab);
     void sync_views();
     void sync_address(bool force = false);
+    bool new_tab_page() const;
+    bool prompt_open() const;
+    PromptResult ask(PromptSpec spec);
+    bool confirm(std::wstring title, std::wstring detail, std::wstring accept);
+    void inform(std::wstring title, std::wstring detail);
+    std::optional<std::wstring> edit_value(std::wstring title, std::wstring detail, std::wstring value, int limit);
+    std::optional<int> edit_number(std::wstring title, std::wstring detail, int initial, int maximum);
+    std::optional<fs::path> pick_local_path(bool directory);
+    void edit_home_shortcut(std::optional<size_t> index);
+    void update_action();
+    Row update_row() const;
+    void show_home_shortcut_menu(size_t index, POINT at);
     void sync_theme();
     void focus_web();
     void set_panel(Panel panel);
@@ -254,6 +283,7 @@ private:
 };
 
 std::wstring address_to_url(std::wstring input, std::wstring_view search);
+std::wstring shortcut_address(std::wstring input);
 std::wstring web_origin(std::wstring_view url);
 bool web_url(std::wstring_view url);
 bool valid_search(std::wstring_view pattern);

@@ -45,12 +45,14 @@ const char* table(Collection collection) {
     case Collection::History: return "history";
     case Collection::Downloads: return "downloads";
     case Collection::Permissions: return "permissions";
+    case Collection::HomeShortcuts: return "home_shortcuts";
     }
     return "history";
 }
 std::vector<Record> read_list(sqlite3* db, Collection collection) {
     const auto sql = std::string("SELECT url,label,detail FROM ") + table(collection)
-        + " ORDER BY rowid DESC LIMIT 300";
+        + (collection == Collection::HomeShortcuts
+            ? " ORDER BY rowid LIMIT " + std::to_string(home_shortcut_limit) : " ORDER BY rowid DESC LIMIT 300");
     Statement query(db, sql.c_str());
     std::vector<Record> result;
     while (query.row()) result.push_back({query.text(0), query.text(1), query.number(2)});
@@ -72,6 +74,7 @@ LoadedState load_state(sqlite3* db) {
     Statement tabs(db, "SELECT url,label,pinned FROM tabs ORDER BY position LIMIT 256");
     while (tabs.row()) state.session.tabs.push_back({tabs.text(0), tabs.text(1), tabs.number(2)});
     state.bookmarks = read_list(db, Collection::Bookmarks);
+    state.home_shortcuts = read_list(db, Collection::HomeShortcuts);
     Statement permissions(db, "SELECT url,label,detail FROM permissions");
     while (permissions.row()) state.permissions.push_back({permissions.text(0), permissions.text(1), permissions.number(2)});
     Statement tuning(db, "SELECT gaming,prewarm,games FROM tuning WHERE id=1");
@@ -109,6 +112,7 @@ void Store::run(fs::path directory) {
             "INSERT OR IGNORE INTO prefs VALUES(1,0,700,5,1,1,'https://www.google.com/search?q=%s',0);"
             "CREATE TABLE IF NOT EXISTS tabs(position INTEGER PRIMARY KEY,url TEXT,label TEXT,pinned INT);"
             "CREATE TABLE IF NOT EXISTS bookmarks(url TEXT PRIMARY KEY,label TEXT,detail INT);"
+            "CREATE TABLE IF NOT EXISTS home_shortcuts(url TEXT PRIMARY KEY,label TEXT,detail INT);"
             "CREATE TABLE IF NOT EXISTS history(url TEXT PRIMARY KEY,label TEXT,detail INT);"
             "CREATE TABLE IF NOT EXISTS downloads(url TEXT PRIMARY KEY,label TEXT,detail INT);"
             "CREATE TABLE IF NOT EXISTS permissions(url TEXT,label TEXT,detail INT,PRIMARY KEY(url,detail));"
@@ -240,6 +244,13 @@ void Store::put(Collection collection, Record record) {
         query.row();
         if (collection == Collection::History)
             exec(db, "DELETE FROM history WHERE rowid < (SELECT max(rowid)-5000 FROM history)");
+    });
+}
+void Store::update_home_shortcut(std::wstring previous_url, Record record) {
+    push([previous_url = std::move(previous_url), record = std::move(record)](sqlite3* db) {
+        Statement query(db, "UPDATE home_shortcuts SET url=?,label=? WHERE url=?");
+        query.bind(1, record.url); query.bind(2, record.label); query.bind(3, previous_url);
+        query.row();
     });
 }
 void Store::erase(Collection collection, std::wstring url, int detail) {

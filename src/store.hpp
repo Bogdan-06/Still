@@ -33,11 +33,12 @@ struct Session {
     std::vector<Record> tabs;
     int selected{};
 };
-enum class Collection { Bookmarks, History, Downloads, Permissions };
+inline constexpr size_t home_shortcut_limit = 7;
+enum class Collection { Bookmarks, History, Downloads, Permissions, HomeShortcuts };
 struct LoadedState {
     Preferences preferences;
     Session session;
-    std::vector<Record> bookmarks, permissions;
+    std::vector<Record> bookmarks, permissions, home_shortcuts;
 };
 struct StoreResult {
     std::unique_ptr<LoadedState> state;
@@ -70,6 +71,7 @@ public:
     void save(Session session);
     void list(Collection collection);
     void put(Collection collection, Record record);
+    void update_home_shortcut(std::wstring previous_url, Record record);
     void erase(Collection collection, std::wstring url, int detail = 0);
     void clear(Collection collection);
     void import_password_file(fs::path path);

@@ -1,20 +1,37 @@
 #include "browser.hpp"
+#include "updates.hpp"
 #include <knownfolders.h>
 #include <exception>
 
 using namespace still;
+
+namespace {
+int startup_notice(HINSTANCE instance, int show, Clock::time_point start, const wchar_t* message) {
+    try {
+        Launch launch;
+        launch.startup_notice = message;
+        Browser browser(std::move(launch), start);
+        browser.run(instance, show == SW_HIDE ? SW_SHOWNORMAL : show);
+    } catch (...) {}
+    return 1;
+}
+}
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     const auto start = Clock::now();
     try {
         Launch launch;
         const auto args = arguments();
+        if (!args.empty() && args.front() == L"--apply-update") return apply_update(args);
         if (!args.empty() && args.front() == L"--open-url") {
             if (args.size() != 2 || !web_url(args[1])) return 1;
             launch.urls.push_back(args[1]);
         } else {
             for (size_t i = 0; i < args.size(); ++i) {
-                if (args[i] == L"--private") launch.private_mode = true;
+                if (i == 0 && args[i] == L"--update-result" && args.size() >= 3) {
+                    launch.update_message = finish_update(args[1], args[2]);
+                    i += 2;
+                } else if (args[i] == L"--private") launch.private_mode = true;
                 else if (args[i] == L"--profile" && i + 1 < args.size()) {
                     launch.explicit_profile = true;
                     launch.directory = fs::absolute(args[++i]).lexically_normal();
@@ -63,8 +80,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                     return 0;
                 }
             }
-            MessageBoxW(nullptr, L"This Still profile is already open.", L"Still", MB_OK | MB_ICONINFORMATION);
-            return 1;
+            return startup_notice(instance, show, start, L"This Still profile is already open.");
         }
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
         const auto temporary = launch.private_mode ? launch.directory : fs::path{};
@@ -87,7 +103,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
         return result;
     } catch (const std::exception&) {
-        MessageBoxW(nullptr, L"Still could not initialize its Windows profile.", L"Still", MB_OK | MB_ICONERROR);
-        return 1;
+        return startup_notice(instance, show, start, L"Still could not initialize its Windows profile.");
     }
 }

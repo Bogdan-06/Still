@@ -71,6 +71,7 @@ public:
     void clip(Box bounds);
     void unclip();
     void fill(Box bounds, Color color, float radius = 0);
+    void wash(Box bounds, D2D1_POINT_2F center, float width, float height, Color color);
     void outline(Box bounds, Color color, float radius = 0, float stroke = 1);
     void line(float x, float y, float to_x, float to_y, Color color, float stroke = 1);
     void text(std::wstring_view value, Box bounds, Text style, Color color, bool center = false);

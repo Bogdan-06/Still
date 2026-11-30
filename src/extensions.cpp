@@ -1,35 +1,50 @@
 #include "browser.hpp"
+#include <cwchar>
 #include <thread>
 
 namespace still {
 namespace {
-std::optional<fs::path> choose_extension_folder(HWND owner) {
-    Com<IFileOpenDialog> dialog;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(dialog.put())))) return {};
-    dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT);
-    dialog->SetTitle(L"Choose the folder containing manifest.json");
-    if (FAILED(dialog->Show(owner))) return {};
-    Com<IShellItem> item;
-    if (FAILED(dialog->GetResult(item.put()))) return {};
-    LPWSTR path{};
-    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return {};
-    return fs::path(take(path));
-}
-
 std::wstring extension_error(HRESULT result) {
     if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || result == E_INVALIDARG)
         return L"WebView2 couldn’t read the extension’s manifest.json.";
     if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) || result == E_NOINTERFACE)
         return L"Extension support is unavailable in this WebView2 environment.";
-    return L"WebView2 couldn’t complete the extension change.";
+    if (result == E_ACCESSDENIED) return L"WebView2 rejected a reserved file name in the extension.";
+    wchar_t code[24]{};
+    swprintf(code, std::size(code), L"0x%08lX", static_cast<unsigned long>(result));
+    return std::wstring(L"WebView2 couldn’t complete the extension change (") + code + L").";
 }
+}
+
+std::wstring Browser::selected_store_id() const {
+    return launch_.private_mode || tabs_.empty() ? std::wstring{} : chrome_store_id(tabs_[selected_index()].url);
+}
+
+bool Browser::store_bar_visible() const {
+    return native_chrome_enabled_ && !fullscreen_ && !launch_.private_mode && panel_ == Panel::None &&
+        !tabs_.empty() && !tabs_[selected_index()].failed && !selected_store_id().empty();
+}
+
+bool Browser::extensions_context_active() const {
+    return panel_ == Panel::Extensions || (listing_install_ && store_bar_visible() &&
+        store_extension_id_ == selected_store_id());
+}
+
+void Browser::install_listing_extension() {
+    if (!store_bar_visible() || extensions_busy_ || extension_context_pending_) return;
+    const auto id = selected_store_id();
+    close_extensions();
+    store_extension_id_ = id;
+    listing_install_ = listing_install_requested_ = true;
+    extension_status_ = L"Preparing the extension manager…";
+    refresh_extensions();
 }
 
 void Browser::close_extensions() {
     ++extensions_generation_;
     KillTimer(window_, store_extension_timer);
     store_extension_job_ = {};
+    listing_install_ = listing_install_requested_ = false;
     extensions_.clear();
     extension_profile_.reset();
     if (extension_controller_) extension_controller_->Close();
@@ -40,7 +55,7 @@ void Browser::close_extensions() {
 }
 
 void Browser::refresh_extensions() {
-    if (closing_ || launch_.private_mode || panel_ != Panel::Extensions ||
+    if (closing_ || launch_.private_mode || !extensions_context_active() ||
         extensions_busy_ || extension_context_pending_) return;
     if (!extension_profile_ && web_profile_) {
         extension_profile_ = web_profile_.as<ICoreWebView2Profile7>();
@@ -54,7 +69,7 @@ void Browser::refresh_extensions() {
             [this, weak = guard(), generation](HRESULT result, ICoreWebView2BrowserExtensionList* list) {
                 if (!live(weak) || generation != extensions_generation_) return;
                 extensions_busy_ = false;
-                if (panel_ != Panel::Extensions) { close_extensions(); return; }
+                if (!extensions_context_active()) { close_extensions(); refresh(); return; }
                 extensions_.clear();
                 UINT32 count{};
                 if (FAILED(result) || !list || FAILED(list->get_Count(&count))) {
@@ -70,7 +85,13 @@ void Browser::refresh_extensions() {
                         handle->get_IsEnabled(&enabled);
                         extensions_.push_back({std::move(handle), take(raw_name), take(raw_id), enabled != FALSE});
                     }
+                    if (std::exchange(listing_install_requested_, false)) {
+                        post([this, generation] {
+                            if (generation == extensions_generation_ && extensions_context_active()) install_store_extension();
+                        });
+                    }
                 }
+                listing_install_requested_ = false;
                 refresh();
             });
         const auto result = extension_profile_->GetBrowserExtensions(done.get());
@@ -92,7 +113,7 @@ void Browser::refresh_extensions() {
     extension_context_pending_ = true;
     auto ready = callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
         [this, weak = guard(), generation](HRESULT result, ICoreWebView2Controller* controller) {
-            if (!live(weak) || generation != extensions_generation_ || panel_ != Panel::Extensions) {
+            if (!live(weak) || generation != extensions_generation_ || !extensions_context_active()) {
                 if (controller) controller->Close();
                 return;
             }
@@ -126,7 +147,7 @@ void Browser::refresh_extensions() {
 
 void Browser::finish_extension_change(HRESULT result, std::wstring success) {
     extensions_busy_ = false;
-    if (closing_ || panel_ != Panel::Extensions) { close_extensions(); return; }
+    if (closing_ || !extensions_context_active()) { close_extensions(); refresh(); return; }
     extension_status_ = SUCCEEDED(result) ? std::move(success) : extension_error(result);
     refresh_extensions();
 }
@@ -135,7 +156,7 @@ void Browser::load_extension() {
     if (launch_.private_mode || panel_ != Panel::Extensions || !extension_profile_ || extensions_busy_) return;
     const auto generation = extensions_generation_;
     extensions_busy_ = true;
-    auto folder = choose_extension_folder(window_);
+    auto folder = pick_local_path(true);
     if (closing_ || generation != extensions_generation_) return;
     if (!folder || panel_ != Panel::Extensions) { finish_extension_change(S_OK, {}); return; }
     std::error_code error;
@@ -145,10 +166,9 @@ void Browser::load_extension() {
     }
     const auto message = L"Load this extension? Extensions can read and change sites according to their permissions.\n\n"
         + folder->wstring();
-    const auto choice = MessageBoxW(window_, message.c_str(), L"Load unpacked extension",
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    const bool accepted = confirm(L"Load unpacked extension", message, L"Load extension");
     if (closing_ || generation != extensions_generation_) return;
-    if (choice != IDYES || panel_ != Panel::Extensions) { finish_extension_change(S_OK, {}); return; }
+    if (!accepted || panel_ != Panel::Extensions) { finish_extension_change(S_OK, {}); return; }
     auto done = callback<ICoreWebView2ProfileAddBrowserExtensionCompletedHandler>(
         [this, weak = guard(), generation](HRESULT result, ICoreWebView2BrowserExtension*) {
             if (live(weak) && generation == extensions_generation_)
@@ -160,7 +180,7 @@ void Browser::load_extension() {
 }
 
 void Browser::install_store_extension() {
-    if (launch_.private_mode || panel_ != Panel::Extensions || !extension_profile_ ||
+    if (launch_.private_mode || !extensions_context_active() || !extension_profile_ ||
         extensions_busy_ || !valid_chrome_store_id(store_extension_id_)) return;
     if (std::any_of(extensions_.begin(), extensions_.end(), [this](const auto& extension) {
         return extension.id == store_extension_id_;
@@ -198,16 +218,22 @@ void Browser::install_store_extension() {
 
 void Browser::finish_store_download() {
     if (!store_extension_job_.valid() ||
-        store_extension_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        store_extension_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready || prompt_open()) return;
     KillTimer(window_, store_extension_timer);
-    if (closing_ || panel_ != Panel::Extensions) { close_extensions(); return; }
+    if (closing_ || !extensions_context_active()) { close_extensions(); refresh(); return; }
 
     std::shared_ptr<StoreExtensionPackage> package;
     try {
         package = store_extension_job_.get();
+    } catch (const StoreExtensionError& error) {
+        extensions_busy_ = false;
+        const auto message = std::string_view(error.what());
+        extension_status_.assign(message.begin(), message.end());
+        refresh();
+        return;
     } catch (...) {
         extensions_busy_ = false;
-        extension_status_ = L"Couldn’t download or verify this extension. Try again from its store listing.";
+        extension_status_ = L"Couldn’t read the extension package.";
         refresh();
         return;
     }
@@ -216,10 +242,10 @@ void Browser::finish_store_download() {
         L") from the Chrome Web Store?\n\nExtensions can read and change sites according to their permissions." +
         (package->permissions.empty() ? std::wstring{} : L"\n\nRequested permissions: " + package->permissions) +
         L"\n\nStore ID: " + store_extension_id_;
-    const auto choice = MessageBoxW(window_, message.c_str(), L"Install Chrome Web Store extension",
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    const bool accepted = confirm(L"Install Chrome Web Store extension", message, L"Install");
     if (closing_ || generation != extensions_generation_) return;
-    if (choice != IDYES || panel_ != Panel::Extensions) { finish_extension_change(S_OK, {}); return; }
+    if (!accepted || !extensions_context_active()) { finish_extension_change(S_OK, {}); return; }
+    extension_status_ = L"Installing in Still…";
 
     auto done = callback<ICoreWebView2ProfileAddBrowserExtensionCompletedHandler>(
         [this, weak = guard(), generation, package](HRESULT result, ICoreWebView2BrowserExtension*) {
@@ -239,10 +265,9 @@ void Browser::change_extension(size_t index, bool remove) {
     const auto extension = extensions_[index];
     extensions_busy_ = true;
     if (remove) {
-        const auto choice = MessageBoxW(window_, (L"Remove " + extension.name + L" from Still?").c_str(),
-            L"Remove extension", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+        const bool accepted = confirm(L"Remove extension?", L"Remove " + extension.name + L" from Still?", L"Remove");
         if (closing_ || generation != extensions_generation_) return;
-        if (choice != IDYES || panel_ != Panel::Extensions) { finish_extension_change(S_OK, {}); return; }
+        if (!accepted || panel_ != Panel::Extensions) { finish_extension_change(S_OK, {}); return; }
         auto done = callback<ICoreWebView2BrowserExtensionRemoveCompletedHandler>(
             [this, weak = guard(), generation, root = launch_.directory / L"store-extensions", id = extension.id](HRESULT result) {
                 if (SUCCEEDED(result) && valid_chrome_store_id(id)) {

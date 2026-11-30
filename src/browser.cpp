@@ -1,5 +1,7 @@
 #include "browser.hpp"
 #include "chrome.hpp"
+#include "prompt.hpp"
+#include "updates.hpp"
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <windowsx.h>
@@ -84,9 +86,8 @@ bool valid_search(std::wstring_view pattern) {
     example.replace(token, 2, L"search");
     return web_url(example);
 }
-std::wstring address_to_url(std::wstring value, std::wstring_view search) {
-    value = trim(std::move(value));
-    if (value.empty() || value == L"about:blank") return L"about:blank";
+namespace {
+std::wstring website_address(const std::wstring& value) {
     if (web_url(value)) return value;
     if (value.find(L"://") != std::wstring::npos) return {};
     if (std::none_of(value.begin(), value.end(), [](wchar_t c) { return iswspace(c); })) {
@@ -98,6 +99,24 @@ std::wstring address_to_url(std::wstring value, std::wstring_view search) {
             if (web_url(url)) return url;
         }
     }
+    return {};
+}
+}
+std::wstring shortcut_address(std::wstring value) {
+    const auto url = website_address(trim(std::move(value)));
+    if (url.empty() || web_origin(url).empty()) return {};
+    auto uri = parsed_url(url);
+    BOOL user_info{};
+    BSTR canonical{};
+    if (!uri || FAILED(uri->HasProperty(Uri_PROPERTY_USER_INFO, &user_info)) || user_info ||
+        FAILED(uri->GetAbsoluteUri(&canonical))) return {};
+    return bstr_string(canonical);
+}
+std::wstring address_to_url(std::wstring value, std::wstring_view search) {
+    value = trim(std::move(value));
+    if (value.empty() || value == L"about:blank") return L"about:blank";
+    if (auto website = website_address(value); !website.empty()) return website;
+    if (value.find(L"://") != std::wstring::npos) return {};
     auto pattern = std::wstring(valid_search(search) ? search : L"https://www.google.com/search?q=%s");
     pattern.replace(pattern.find(L"%s"), 2, encode(value));
     return pattern;
@@ -129,8 +148,14 @@ LRESULT CALLBACK edit_subclass(HWND win, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
     auto* browser = reinterpret_cast<Browser*>(ref);
     if (msg == WM_NCDESTROY) RemoveWindowSubclass(win, edit_subclass, id);
     if (msg == WM_GETDLGCODE) return DefSubclassProc(win, msg, wp, lp) | DLGC_WANTALLKEYS;
+    if (id == 3 && msg == WM_KEYDOWN && wp == VK_TAB) {
+        browser->command(HomeSearchTab);
+        return 0;
+    }
+    if (id == 3 && msg == WM_CHAR && wp == VK_TAB) return 0;
     if (msg == WM_CHAR && wp == VK_RETURN) {
         if (id == 1) browser->command(AddressGo);
+        else if (id == 3) browser->command(HomeSearchGo);
         else browser->command((GetKeyState(VK_SHIFT) < 0) ? FindPrevious : FindNext);
         return 0;
     }
@@ -142,18 +167,20 @@ LRESULT CALLBACK edit_subclass(HWND win, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
 }
 bool Browser::make_controls() {
     const auto create = [&](UINT_PTR id) {
-        HWND win = CreateWindowExW(0, L"EDIT", nullptr, WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+        HWND win = CreateWindowExW(0, L"EDIT", nullptr, WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | ES_AUTOHSCROLL,
             0, 0, 0, 0, window_, reinterpret_cast<HMENU>(id), nullptr, nullptr);
         if (win) {
-            SendMessageW(win, EM_SETLIMITTEXT, id == 1 ? 32768 : 1024, 0);
+            SendMessageW(win, EM_SETLIMITTEXT, id == 2 ? 1024 : 32768, 0);
             SetWindowSubclass(win, edit_subclass, id, reinterpret_cast<DWORD_PTR>(this));
         }
         return win;
     };
     address_ = create(1);
     find_edit_ = create(2);
-    if (!address_ || !find_edit_) return false;
-    chrome_ = std::make_unique<Chrome>(window_, address_, find_edit_);
+    home_edit_ = create(3);
+    if (!address_ || !find_edit_ || !home_edit_) return false;
+    chrome_ = std::make_unique<Chrome>(window_, address_, find_edit_, home_edit_);
+    prompt_ = std::make_unique<InlinePrompt>(window_);
     chrome_->dpi(GetDpiForWindow(window_));
     return true;
 }
@@ -167,10 +194,10 @@ int Browser::run(HINSTANCE instance, int show) {
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     cls.hbrBackground = nullptr;
-    if (!RegisterClassW(&cls)) return 1;
+    if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
     tabs_.emplace_back();
     tabs_.front().key.id = active_id_ = next_id_++;
-    std::wstring caption = L"Still";
+    std::wstring caption = launch_.startup_notice.empty() ? L"Still" : L"Still — Startup";
     if (launch_.private_mode) caption += L" Private";
     if (launch_.explicit_profile) caption += L" — Profile";
     HWND win = CreateWindowW(cls.lpszClassName, caption.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -212,8 +239,20 @@ int Browser::run(HINSTANCE instance, int show) {
 }
 void Browser::boot() {
     if (closing_) return;
-    if (!launch_.private_mode) store_ = std::make_unique<Store>(window_, launch_.directory);
-    else startup_complete_ = true;
+    if (!launch_.startup_notice.empty()) {
+        chrome_->enable_full_paint();
+        native_chrome_enabled_ = true;
+        refresh(true);
+        inform(L"Still", launch_.startup_notice);
+        PostMessageW(window_, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (!launch_.private_mode) {
+        store_ = std::make_unique<Store>(window_, launch_.directory);
+        updates_ = std::make_unique<Updates>(launch_.directory);
+        SetTimer(window_, update_check_timer, 20000, nullptr);
+        if (!launch_.update_message.empty()) status(launch_.update_message);
+    } else startup_complete_ = true;
     if (!launch_.urls.empty()) {
         session_touched_ = true;
         const auto first = address_to_url(launch_.urls.front(), prefs_.search);
@@ -227,7 +266,7 @@ void Browser::boot() {
     chrome_->enable_full_paint();
     native_chrome_enabled_ = true;
     if (auto* item = selected()) load_tab(*item);
-    refresh();
+    refresh(true);
 }
 void Browser::post(std::function<void()> task) {
     if (closing_) return;
@@ -263,6 +302,7 @@ void Browser::read_store() {
         if (auto& loaded = result.state) {
             prefs_ = std::move(loaded->preferences);
             bookmarks_ = std::move(loaded->bookmarks);
+            home_shortcuts_ = std::move(loaded->home_shortcuts);
             permissions_ = std::move(loaded->permissions);
             startup_complete_ = true;
             watch_games();
@@ -376,8 +416,7 @@ void Browser::close_tab(size_t index) {
     if (index >= tabs_.size()) return;
     const auto id = tabs_[index].key.id;
     if (tab_downloading(id)) {
-        if (MessageBoxW(window_, L"Close this tab and cancel its downloads?", L"Still",
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+        if (!confirm(L"Close tab?", L"Closing this tab will cancel its active downloads.", L"Close tab")) return;
         std::vector<Com<ICoreWebView2DownloadOperation>> cancel;
         for (auto& download : downloads_) if (download.tab_id == id) cancel.push_back(download.operation);
         for (const auto& download : cancel) download->Cancel();
@@ -444,8 +483,14 @@ void Browser::sync_views() {
 void Browser::sync_address(bool force) {
     auto* item = selected();
     if (!item || (address_focus_ && !force)) return;
+    if ((force || item->url != L"about:blank") && GetWindowTextLengthW(home_edit_))
+        SetWindowTextW(home_edit_, L"");
     auto address = item->url == L"about:blank" ? L"" : item->url;
     if (window_text(address_) != address) SetWindowTextW(address_, address.c_str());
+}
+bool Browser::new_tab_page() const {
+    return native_chrome_enabled_ && !fullscreen_ && !engine_failed_ && panel_ == Panel::None &&
+        !tabs_.empty() && tabs_[selected_index()].url == L"about:blank";
 }
 void Browser::focus_web() {
     auto* item = selected();
@@ -498,19 +543,24 @@ void Browser::refresh(bool needs_layout) {
         SetPropW(window_, L"Still.NativeTabCount", reinterpret_cast<HANDLE>(count(ResourceState::Native)));
         SetPropW(window_, L"Still.Panel", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(panel_)));
     }
-    if (needs_layout) layout();
+    if (listing_install_ && !extensions_context_active()) close_extensions();
+    if (needs_layout || (chrome_ && chrome_->store_bar_visible() != store_bar_visible()) ||
+        (home_edit_ && bool(GetWindowLongPtrW(home_edit_, GWL_STYLE) & WS_VISIBLE) != new_tab_page()))
+        layout();
     InvalidateRect(window_, nullptr, FALSE);
 }
 void Browser::layout() {
     if (!chrome_ || layout_pending_) return;
     layout_pending_ = true;
-    chrome_->layout(find_visible_, fullscreen_, prefs_.horizontal_tabs, prefs_.sidebar_collapsed);
+    chrome_->layout(find_visible_, fullscreen_, prefs_.horizontal_tabs, prefs_.sidebar_collapsed, new_tab_page(),
+        store_bar_visible());
     sync_views();
     if (!launch_.metrics.empty()) {
         SetPropW(window_, L"Still.SidebarVisible", reinterpret_cast<HANDLE>(UINT_PTR(chrome_->sidebar_visible())));
         SetPropW(window_, L"Still.ContentLeft", reinterpret_cast<HANDLE>(UINT_PTR(chrome_->content_rect().left)));
         SetPropW(window_, L"Still.Compact", reinterpret_cast<HANDLE>(UINT_PTR(chrome_->compact())));
     }
+    if (prompt_) prompt_->layout(dark_);
     layout_pending_ = false;
 }
 void Browser::edit_focus(HWND edit, bool focused) {
@@ -614,7 +664,9 @@ LRESULT Browser::message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
-    case WM_CTLCOLOREDIT: if (chrome_) return chrome_->edit_color(reinterpret_cast<HDC>(wp)); break;
+    case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT:
+        if (chrome_) return chrome_->edit_color(reinterpret_cast<HDC>(wp));
+        break;
     case WM_KEYDOWN:
         if (chrome_ && GetFocus() == window_ && wp == VK_TAB) {
             chrome_->advance_focus(GetKeyState(VK_SHIFT) < 0);
@@ -639,6 +691,9 @@ LRESULT Browser::message(UINT msg, WPARAM wp, LPARAM lp) {
                 const auto index = hit - (hit >= TabClose ? TabClose : SelectTab);
                 if (msg == WM_MBUTTONUP) close_tab(size_t(index));
                 else mouse_menu(index + TabMenu, chrome_->screen_point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)));
+            } else if (msg == WM_RBUTTONUP && hit >= OpenHomeShortcut && hit < OpenPinned) {
+                const auto index = hit - (hit >= HomeShortcutMenu ? HomeShortcutMenu : OpenHomeShortcut);
+                show_home_shortcut_menu(size_t(index), chrome_->screen_point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)));
             }
         }
         return 0;
@@ -665,6 +720,15 @@ LRESULT Browser::message(UINT msg, WPARAM wp, LPARAM lp) {
         switch (wp) {
         case chrome_motion_timer: if (chrome_) chrome_->motion_tick(); break;
         case store_extension_timer: finish_store_download(); break;
+        case update_check_timer:
+            if (updates_) {
+                SetTimer(window_, update_check_timer, 12 * 60 * 60 * 1000, nullptr);
+                if (updates_->check(true)) { SetTimer(window_, update_poll_timer, 150, nullptr); refresh(); }
+            }
+            break;
+        case update_poll_timer:
+            if (updates_ && updates_->poll()) { KillTimer(window_, update_poll_timer); refresh(); }
+            break;
         case SaveTimer: KillTimer(window_, SaveTimer); save_session(); break;
         case PolicyTimer:
             KillTimer(window_, PolicyTimer);
@@ -679,9 +743,10 @@ LRESULT Browser::message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_CLOSE:
+        if (prompt_open()) { prompt_->cancel(); return 0; }
         clean_downloads();
-        if (!downloads_.empty() && MessageBoxW(window_, L"Quit Still and cancel active downloads?", L"Still",
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return 0;
+        if (!downloads_.empty() &&
+            !confirm(L"Quit Still?", L"Quitting will cancel active downloads.", L"Quit Still")) return 0;
         shutdown();
         DestroyWindow(window_);
         return 0;
@@ -696,6 +761,7 @@ void Browser::shutdown() {
     if (closing_) return;
     save_session();
     closing_ = true;
+    if (prompt_) prompt_->cancel();
     *alive_ = false;
     watch_pressure(false);
     watch_games();
@@ -704,7 +770,7 @@ void Browser::shutdown() {
         mailbox_->window = nullptr;
     }
     for (UINT_PTR id : {SaveTimer, PolicyTimer, DashboardTimer, ReclaimTimer, UINT_PTR(5), UINT_PTR(6),
-         PrewarmTimer, chrome_motion_timer})
+         PrewarmTimer, chrome_motion_timer, update_check_timer, update_poll_timer})
         KillTimer(window_, id);
     tasks_.clear();
     hide_find();
@@ -725,6 +791,44 @@ void Browser::shutdown() {
             RemovePropW(window_, name);
     }
 }
+void Browser::update_action() {
+    if (!updates_) return;
+    bool started{};
+    switch (updates_->state()) {
+    case UpdateState::checking:
+    case UpdateState::downloading: return;
+    case UpdateState::available: started = updates_->download(); break;
+    case UpdateState::ready:
+        clean_downloads();
+        if (!downloads_.empty()) {
+            inform(L"Downloads in progress", L"Finish active downloads before restarting Still.");
+            return;
+        }
+        if (updates_->restart(launch_.explicit_profile ? launch_.directory : fs::path{})) {
+            shutdown();
+            DestroyWindow(window_);
+            return;
+        }
+        break;
+    default: started = updates_->check(false); break;
+    }
+    if (started) SetTimer(window_, update_poll_timer, 150, nullptr);
+    refresh();
+}
+
+Row Browser::update_row() const {
+    if (!updates_) return {L"Browser updates", L"Available in a regular Still window"};
+    const auto detail = !launch_.update_message.empty() && updates_->state() == UpdateState::waiting
+        ? launch_.update_message : updates_->detail();
+    switch (updates_->state()) {
+    case UpdateState::checking: return {L"Browser updates", detail, L"Checking"};
+    case UpdateState::downloading: return {L"Browser updates", detail, L"Downloading"};
+    case UpdateState::available: return {L"Browser updates", detail, L"Download", BrowserUpdate};
+    case UpdateState::ready: return {L"Browser updates", detail, L"Restart and update", BrowserUpdate};
+    default: return {L"Browser updates", detail, L"Check", BrowserUpdate};
+    }
+}
+
 void Browser::spawn_private() {
     SHELLEXECUTEINFOW execute{};
     execute.cbSize = sizeof(execute);

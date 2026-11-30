@@ -4,8 +4,13 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <stdexcept>
 
 namespace still {
+class StoreExtensionError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 struct StoreExtensionPackage {
     std::filesystem::path folder;
     std::wstring name, version, permissions;

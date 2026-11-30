@@ -1,5 +1,6 @@
 #include "browser.hpp"
 #include "chrome.hpp"
+#include "prompt.hpp"
 #include "policy.hpp"
 #ifdef _MSC_VER
 #include <WebView2EnvironmentOptions.h>
@@ -10,6 +11,16 @@
 
 namespace still {
 namespace {
+struct PromptDeferral {
+    Com<ICoreWebView2Deferral> value;
+    ~PromptDeferral() { if (value) value->Complete(); }
+};
+template<class Event>
+std::shared_ptr<PromptDeferral> defer_prompt(Event* event) {
+    auto deferred = std::make_shared<PromptDeferral>();
+    if (FAILED(event->GetDeferral(deferred->value.put())) || !deferred->value) return {};
+    return deferred;
+}
 constexpr std::array tracker_domains{
     L"doubleclick.net", L"googlesyndication.com", L"googleadservices.com",
     L"adnxs.com", L"scorecardresearch.com", L"adsrvr.org",
@@ -88,7 +99,7 @@ void Browser::initialize_engine() {
             v5->add_BrowserProcessExited(exit.get(), &token);
         }
         schedule_views();
-        if (panel_ == Panel::Extensions) refresh_extensions();
+        if (extensions_context_active()) refresh_extensions();
     });
     Com<ICoreWebView2EnvironmentOptions> options;
 #ifdef _MSC_VER
@@ -130,7 +141,7 @@ void Browser::recover_engine() {
     if (engine_attempt_++ == 0) {
         status(L"Restarting the web engine…");
         if (auto* item = selected()) load_tab(*item);
-        if (panel_ == Panel::Extensions) refresh_extensions();
+        if (extensions_context_active()) refresh_extensions();
     } else {
         engine_error(E_ABORT);
     }
@@ -246,6 +257,7 @@ void Browser::configure_view(Tab& item) {
     if (settings) {
         settings->put_AreHostObjectsAllowed(FALSE);
         settings->put_IsStatusBarEnabled(TRUE);
+        settings->put_AreDefaultScriptDialogsEnabled(FALSE);
         settings->put_IsBuiltInErrorPageEnabled(TRUE);
     }
     if (auto controller = item.controller.as<ICoreWebView2Controller4>())
@@ -488,6 +500,25 @@ void Browser::register_events(Tab& item) {
             if (live(weak)) on_permission(key, args);
         });
     view->add_PermissionRequested(permissions.get(), &token);
+    auto script_dialog = callback<ICoreWebView2ScriptDialogOpeningEventHandler>(
+        [this, weak, key](ICoreWebView2*, ICoreWebView2ScriptDialogOpeningEventArgs* args) {
+            if (live(weak)) on_script_dialog(key, args);
+        });
+    view->add_ScriptDialogOpening(script_dialog.get(), &token);
+    if (auto auth = view.as<ICoreWebView2_10>()) {
+        const auto handler = callback<ICoreWebView2BasicAuthenticationRequestedEventHandler>(
+            [this, weak, key](ICoreWebView2*, ICoreWebView2BasicAuthenticationRequestedEventArgs* args) {
+                if (live(weak)) on_http_auth(key, args);
+            });
+        auth->add_BasicAuthenticationRequested(handler.get(), &token);
+    }
+    if (auto context = view.as<ICoreWebView2_11>()) {
+        const auto handler = callback<ICoreWebView2ContextMenuRequestedEventHandler>(
+            [this, weak, key](ICoreWebView2*, ICoreWebView2ContextMenuRequestedEventArgs* args) {
+                if (live(weak)) on_web_menu(key, args);
+            });
+        context->add_ContextMenuRequested(handler.get(), &token);
+    }
     if (auto v4 = view.as<ICoreWebView2_4>()) {
         auto handler = callback<ICoreWebView2DownloadStartingEventHandler>(
             [this, weak, key](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) {
@@ -604,17 +635,22 @@ void Browser::on_permission(ViewKey key, ICoreWebView2PermissionRequestedEventAr
         return;
     }
     if (item->key.id != active_id_) return;
-    Com<ICoreWebView2Deferral> deferral;
-    if (FAILED(args->GetDeferral(deferral.put())) || !deferral) return;
+    auto deferral = defer_prompt(args);
+    if (!deferral) return;
     const auto navigation = item->navigation;
     post([this, key, navigation, origin, kind, args = Com(args), deferral = std::move(deferral)] {
         auto* current = tab(key);
         if (current && current->key.id == active_id_ && current->navigation == navigation) {
-            const auto prompt = origin + L"\n\n" + permission_name(kind) +
-                (launch_.private_mode ? L"\n\nAllow for this private session?" :
-                 L"\n\nYes: allow and remember. No: block and remember. Cancel: block once.");
-            const int answer = MessageBoxW(window_, prompt.c_str(), L"Website permission · Still",
-                MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
+            PromptSpec spec;
+            spec.title = permission_name(kind);
+            spec.detail = origin + (launch_.private_mode
+                ? L"\n\nDecisions apply for this private session." : L"\n\nAllow or block this request from the site.");
+            spec.buttons = {{IDCANCEL, L"Block once"},
+                {IDNO, launch_.private_mode ? L"Block for session" : L"Always block"},
+                {IDYES, launch_.private_mode ? L"Allow for session" : L"Always allow"}};
+            spec.primary = IDYES;
+            spec.enter = IDCANCEL;
+            const auto answer = ask(std::move(spec)).action;
             current = tab(key);
             if (current && current->key.id == active_id_ && current->navigation == navigation &&
                 (answer == IDYES || answer == IDNO)) {
@@ -626,12 +662,156 @@ void Browser::on_permission(ViewKey key, ICoreWebView2PermissionRequestedEventAr
                 if (panel_ == Panel::Permissions) refresh();
             }
         }
-        deferral->Complete();
+    });
+}
+void Browser::on_script_dialog(ViewKey key, ICoreWebView2ScriptDialogOpeningEventArgs* args) {
+    const auto* item = tab(key);
+    if (!item || key.id != active_id_) return;
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND kind{};
+    if (FAILED(args->get_Kind(&kind))) return;
+    LPWSTR raw{};
+    args->get_Uri(&raw);
+    auto origin = web_origin(take(std::exchange(raw, nullptr)));
+    args->get_Message(&raw);
+    auto text = take(std::exchange(raw, nullptr));
+    if (text.size() > 16000) text = text.substr(0, 15999) + L"…";
+    args->get_DefaultText(&raw);
+    auto initial = take(raw);
+    if (initial.size() > 32768) initial.resize(32768);
+    auto deferral = defer_prompt(args);
+    if (!deferral) return;
+    const auto navigation = item->navigation;
+    post([this, key, navigation, kind, origin = std::move(origin), text = std::move(text), initial = std::move(initial),
+            args = Com(args), deferral = std::move(deferral)]() mutable {
+        const auto* current = tab(key);
+        if (current && key.id == active_id_ && current->navigation == navigation) {
+            PromptSpec spec;
+            spec.title = kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD ? L"Leave this page?" : L"Message from a website";
+            spec.detail = origin.empty() ? text : origin + L"\n\n" + text;
+            if (kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT)
+                spec.fields.push_back({L"Response", std::move(initial)});
+            if (kind != COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT)
+                spec.buttons.push_back({IDCANCEL, kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD ? L"Stay" : L"Cancel"});
+            spec.buttons.push_back({IDOK, kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD ? L"Leave" : L"OK"});
+            spec.primary = IDOK;
+            spec.enter = kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD ? IDCANCEL : IDOK;
+            auto answer = ask(std::move(spec));
+            current = tab(key);
+            if (answer.action == IDOK && current && key.id == active_id_ && current->navigation == navigation) {
+                if (kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT)
+                    args->put_ResultText(answer.values.front().c_str());
+                args->Accept();
+            }
+        }
+    });
+}
+
+void Browser::on_http_auth(ViewKey key, ICoreWebView2BasicAuthenticationRequestedEventArgs* args) {
+    args->put_Cancel(TRUE);
+    const auto* item = tab(key);
+    if (!item || key.id != active_id_) return;
+    LPWSTR raw{};
+    args->get_Uri(&raw);
+    auto origin = web_origin(take(raw));
+    if (origin.empty()) return;
+    auto deferral = defer_prompt(args);
+    if (!deferral) return;
+    const auto navigation = item->navigation;
+    post([this, key, navigation, origin = std::move(origin), args = Com(args), deferral = std::move(deferral)] {
+        const auto* current = tab(key);
+        if (current && key.id == active_id_ && current->navigation == navigation) {
+            PromptSpec spec;
+            spec.title = L"Website sign-in";
+            spec.detail = origin;
+            spec.fields = {{L"Username", L""}, {L"Password", L"", 32768, true}};
+            spec.buttons = {{IDCANCEL, L"Cancel"}, {IDOK, L"Sign in"}};
+            spec.primary = spec.enter = IDOK;
+            auto answer = ask(std::move(spec));
+            current = tab(key);
+            if (answer.action == IDOK) {
+                Com<ICoreWebView2BasicAuthenticationResponse> response;
+                if (current && key.id == active_id_ && current->navigation == navigation &&
+                    SUCCEEDED(args->get_Response(response.put())) && response &&
+                    SUCCEEDED(response->put_UserName(answer.values[0].c_str())) &&
+                    SUCCEEDED(response->put_Password(answer.values[1].c_str())))
+                    args->put_Cancel(FALSE);
+                auto& password = answer.values[1];
+                SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
+            }
+        }
+    });
+}
+
+void Browser::on_web_menu(ViewKey key, ICoreWebView2ContextMenuRequestedEventArgs* args) {
+    args->put_Handled(TRUE);
+    const auto* item = tab(key);
+    if (!item || key.id != active_id_) return;
+    POINT location{};
+    Com<ICoreWebView2ContextMenuItemCollection> menu;
+    if (FAILED(args->get_Location(&location)) || FAILED(args->get_MenuItems(menu.put())) || !menu) return;
+    auto deferral = defer_prompt(args);
+    if (!deferral) return;
+    auto bounds = chrome_->content_rect();
+    const auto anchor = chrome_->screen_point(bounds.left + location.x, bounds.top + location.y);
+    const auto navigation = item->navigation;
+    post([this, key, navigation, anchor, menu = std::move(menu), args = Com(args), deferral = std::move(deferral)]() mutable {
+        const auto valid = [&] {
+            const auto* current = tab(key);
+            return current && key.id == active_id_ && current->navigation == navigation && panel_ == Panel::None;
+        };
+        std::vector<Com<ICoreWebView2ContextMenuItemCollection>> levels;
+        levels.push_back(std::move(menu));
+        while (valid()) {
+            PromptSpec spec;
+            spec.anchor = anchor;
+            if (levels.size() > 1) spec.items.push_back({-1, L"Back"});
+            UINT32 count{};
+            levels.back()->get_Count(&count);
+            for (UINT32 i = 0; i < count; ++i) {
+                Com<ICoreWebView2ContextMenuItem> entry;
+                if (FAILED(levels.back()->GetValueAtIndex(i, entry.put())) || !entry) continue;
+                auto kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+                entry->get_Kind(&kind);
+                if (kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR) { spec.items.push_back({}); continue; }
+                LPWSTR raw{};
+                entry->get_Label(&raw);
+                const auto label = take(std::exchange(raw, nullptr));
+                std::wstring clean;
+                for (size_t j = 0; j < label.size(); ++j) {
+                    if (label[j] != L'&') clean += label[j];
+                    else if (j + 1 < label.size() && label[j+1] == L'&') clean += label[++j];
+                }
+                entry->get_ShortcutKeyDescription(&raw);
+                auto hint = take(raw);
+                if (kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU) hint = L"›";
+                BOOL enabled{}, checked{};
+                entry->get_IsEnabled(&enabled);
+                entry->get_IsChecked(&checked);
+                spec.items.push_back({int(i) + 1, std::move(clean), std::move(hint), enabled != FALSE, checked != FALSE});
+            }
+            const auto action = ask(std::move(spec)).action;
+            if (!action || !valid()) break;
+            if (action == -1) { levels.pop_back(); continue; }
+            Com<ICoreWebView2ContextMenuItem> item;
+            if (FAILED(levels.back()->GetValueAtIndex(UINT32(action - 1), item.put())) || !item) break;
+            auto kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+            item->get_Kind(&kind);
+            if (kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU) {
+                Com<ICoreWebView2ContextMenuItemCollection> entries;
+                if (FAILED(item->get_Children(entries.put())) || !entries) break;
+                levels.push_back(std::move(entries));
+            } else {
+                INT32 command_id{};
+                if (SUCCEEDED(item->get_CommandId(&command_id))) args->put_SelectedCommandId(command_id);
+                break;
+            }
+        }
     });
 }
 void Browser::on_download(ViewKey key, ICoreWebView2DownloadStartingEventArgs* args) {
     Com<ICoreWebView2DownloadOperation> operation;
     if (FAILED(args->get_DownloadOperation(operation.put())) || !operation) return;
+    args->put_Handled(TRUE);
     auto row = download_record(operation.get());
     Download download{key.id, row.url, operation};
     auto change = callback<ICoreWebView2StateChangedEventHandler>(

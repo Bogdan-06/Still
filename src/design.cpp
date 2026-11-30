@@ -143,6 +143,18 @@ void Painter::fill(Box bounds, Color color, float radius) {
     if (radius) target_->FillRoundedRectangle(D2D1::RoundedRect(bounds, radius, radius), brush_.get());
     else target_->FillRectangle(bounds, brush_.get());
 }
+void Painter::wash(Box bounds, D2D1_POINT_2F center, float width, float height, Color color) {
+    auto transparent = color;
+    transparent.a = 0;
+    const D2D1_GRADIENT_STOP stops[]{{0, color}, {1, transparent}};
+    Com<ID2D1GradientStopCollection> ramp;
+    if (FAILED(target_->CreateGradientStopCollection(stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, ramp.put())))
+        return;
+    Com<ID2D1RadialGradientBrush> brush;
+    if (SUCCEEDED(target_->CreateRadialGradientBrush(
+        D2D1::RadialGradientBrushProperties(center, {0, 0}, width, height), ramp.get(), brush.put())))
+        target_->FillRectangle(bounds, brush.get());
+}
 void Painter::outline(Box bounds, Color color, float radius, float stroke) {
     brush_->SetColor(color);
     if (radius) target_->DrawRoundedRectangle(D2D1::RoundedRect(bounds, radius, radius), brush_.get(), stroke);
@@ -220,8 +232,12 @@ void Painter::button(Box b, Icon name, State state, Surface treatment) {
 void Painter::button(Box b, std::wstring_view label, Icon name, State state, Surface treatment) {
     surface(b, state, treatment);
     const auto fg = !state.enabled ? colors_.disabled : treatment == Surface::accent ? colors_.on_accent : colors_.text;
-    icon(name, {b.left + sm, b.top, b.left + sm + 16, b.bottom}, fg, 16);
-    text(label, {b.left + xxl, b.top, b.right - sm, b.bottom}, Text::body, fg);
+    if (name == Icon::count) {
+        text(label, {b.left + sm, b.top, b.right - sm, b.bottom}, Text::body_strong, fg, true);
+    } else {
+        icon(name, {b.left + sm, b.top, b.left + sm + 16, b.bottom}, fg, 16);
+        text(label, {b.left + xxl, b.top, b.right - sm, b.bottom}, Text::body, fg);
+    }
 }
 void Painter::field(Box b, State state) {
     fill(b, colors_.control, control_radius);

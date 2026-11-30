@@ -1,5 +1,6 @@
 #include "browser.hpp"
 #include "chrome.hpp"
+#include "prompt.hpp"
 #include <dpapi.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -229,23 +230,6 @@ std::vector<SavedLogin> lookup_passwords(sqlite3* db, const std::wstring& origin
     return matches;
 }
 
-std::optional<fs::path> choose_password_file(HWND owner) {
-    Com<IFileOpenDialog> dialog;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(dialog.put())))) return {};
-    const COMDLG_FILTERSPEC types[]{{L"Firefox password export", L"*.csv"}};
-    dialog->SetFileTypes(UINT(std::size(types)), types);
-    dialog->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT);
-    dialog->SetTitle(L"Import Firefox passwords");
-    if (FAILED(dialog->Show(owner))) return {};
-    Com<IShellItem> item;
-    if (FAILED(dialog->GetResult(item.put()))) return {};
-    PWSTR raw{};
-    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw))) return {};
-    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path(raw, CoTaskMemFree);
-    return fs::path(path.get());
-}
-
 HRESULT fill_password(ICoreWebView2* view, const std::wstring& origin, SavedLogin& login,
     ICoreWebView2ExecuteScriptCompletedHandler* completion) {
     auto context = entropy_for(origin, login.username);
@@ -297,9 +281,8 @@ HRESULT fill_password(ICoreWebView2* view, const std::wstring& origin, SavedLogi
 
 void Browser::import_passwords() {
     if (!store_ || launch_.private_mode || importing_passwords_) return;
-    // A modal file picker can process other window messages while it is open.
     importing_passwords_ = true;
-    auto file = choose_password_file(window_);
+    auto file = pick_local_path(false);
     if (!file || closing_) { importing_passwords_ = false; return; }
     status(L"Importing passwords…");
     store_->import_password_file(std::move(*file));
@@ -326,8 +309,7 @@ void Browser::request_saved_login() {
     LoginRequest request{current->key, current->navigation, ++next_login_request_,
         source ? password_origin(source.get()) : std::wstring{}};
     if (request.origin.empty() || !login_tab(request)) {
-        MessageBoxW(window_, L"Open a secure website’s sign-in page before filling a saved login.",
-            L"Still passwords", MB_OK | MB_ICONINFORMATION);
+        inform(L"Still passwords", L"Open a secure website’s sign-in page before filling a saved login.");
         return;
     }
     login_request_ = request;
@@ -340,29 +322,22 @@ void Browser::accept_saved_login(PasswordLookup& lookup) {
     login_request_.reset();
     if (!login_tab(request)) return;
     if (lookup.failed || lookup.accounts.empty()) {
-        MessageBoxW(window_, lookup.failed ? L"Still couldn’t read the password vault." : L"No saved login for this site.",
-            L"Still passwords", MB_OK | MB_ICONINFORMATION);
+        inform(L"Still passwords", lookup.failed ? L"Still couldn’t read the password vault." : L"No saved login for this site.");
         return;
     }
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, request.origin.c_str());
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    PromptSpec menu;
+    menu.title = request.origin;
+    menu.anchor = chrome_->anchor(Menu);
     for (size_t i = 0; i < lookup.accounts.size(); ++i) {
         const auto& username = lookup.accounts[i].username;
         auto label = username.empty() ? std::wstring(L"No username") : username.substr(0, 120);
         if (username.size() > 120) label += L"…";
-        for (size_t j = 0; j < label.size(); ++j) {
-            if (label[j] < L' ') label[j] = L' ';
-            else if (label[j] == L'&') label.insert(j++, 1, L'&');
-        }
-        AppendMenuW(menu, MF_STRING, i + 1, label.c_str());
+        for (auto& ch : label) if (ch < L' ') ch = L' ';
+        menu.items.push_back({int(i + 1), std::move(label)});
     }
     choosing_login_ = true;
-    const auto anchor = chrome_->anchor(Menu);
-    const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, anchor.x, anchor.y, 0, window_, nullptr);
+    const auto choice = ask(std::move(menu)).action;
     choosing_login_ = false;
-    DestroyMenu(menu);
     if (!choice || size_t(choice) > lookup.accounts.size()) return;
 
     auto* current = login_tab(request);
@@ -370,10 +345,12 @@ void Browser::accept_saved_login(PasswordLookup& lookup) {
     auto handler = callback<ICoreWebView2ExecuteScriptCompletedHandler>(
         [this, weak = guard(), request](HRESULT error, LPCWSTR result) {
             if (live(weak) && login_tab(request) && (FAILED(error) || !result || std::wstring_view(result) != L"true"))
-                MessageBoxW(window_, L"Still couldn’t find a matching sign-in form on this page.",
-                    L"Still passwords", MB_OK | MB_ICONINFORMATION);
+                post([this, request] {
+                    if (login_tab(request))
+                        inform(L"Still passwords", L"Still couldn’t find a matching sign-in form on this page.");
+                });
         });
     if (FAILED(fill_password(current->view.get(), request.origin, lookup.accounts[size_t(choice - 1)], handler.get())))
-        MessageBoxW(window_, L"Still couldn’t fill this saved login.", L"Still passwords", MB_OK | MB_ICONINFORMATION);
+        inform(L"Still passwords", L"Still couldn’t fill this saved login.");
 }
 }

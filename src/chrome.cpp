@@ -2,22 +2,29 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
+#include <cwctype>
 
 namespace still {
 namespace {
 using namespace design;
 constexpr float toolbar_height = 48, horizontal_height = 40, find_height = 40, rail_width = 224;
-constexpr float compact_width = 800, tab_stride = 36, panel_stride = 52;
+constexpr float compact_width = 800, tab_stride = 36, panel_stride = 52, store_bar_height = 40;
 constexpr auto address_cue = L"Search or enter an address";
 constexpr auto find_cue = L"Find in page";
 COLORREF rgb(Color c) { return RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255)); }
+LRESULT CALLBACK hint_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, hint_proc, id);
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
 }
 
-Chrome::Chrome(HWND window, HWND address, HWND find_edit)
-    : window_(window), address_(address), find_edit_(find_edit), painter_(window) {
+Chrome::Chrome(HWND window, HWND address, HWND find_edit, HWND home_edit)
+    : window_(window), address_(address), find_edit_(find_edit), home_edit_(home_edit), painter_(window) {
     hits_.reserve(48);
     SendMessageW(address_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(address_cue));
     SendMessageW(find_edit_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(find_cue));
+    SendMessageW(home_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(address_cue));
 }
 Chrome::~Chrome() {
     if (edit_font_) DeleteObject(edit_font_);
@@ -32,6 +39,7 @@ void Chrome::dpi(UINT value) {
         L"Segoe UI Variable Text");
     SendMessageW(address_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
     SendMessageW(find_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+    SendMessageW(home_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
 }
 void Chrome::edit_style(bool dark) {
     contrast_ = high_contrast_enabled();
@@ -46,6 +54,7 @@ void Chrome::edit_style(bool dark) {
     edit_background_ = CreateSolidBrush(edit_fill_);
     InvalidateRect(address_, nullptr, TRUE);
     InvalidateRect(find_edit_, nullptr, TRUE);
+    InvalidateRect(home_edit_, nullptr, TRUE);
 }
 LRESULT Chrome::edit_color(HDC dc) {
     SetTextColor(dc, edit_text_);
@@ -66,7 +75,7 @@ bool Chrome::paint_edit_cue(HWND edit) {
     GetClientRect(edit, &client);
     text.top = client.top;
     text.bottom = client.bottom;
-    DrawTextW(dc, edit == address_ ? address_cue : find_cue, -1, &text,
+    DrawTextW(dc, edit == find_edit_ ? find_cue : address_cue, -1, &text,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (old_font) SelectObject(dc, old_font);
     EndPaint(edit, &paint);
@@ -74,7 +83,13 @@ bool Chrome::paint_edit_cue(HWND edit) {
 }
 Chrome::Box Chrome::address_box() const { return rect(152, nav_top_ + sm, width_ - 292, control_height); }
 Chrome::Box Chrome::find_box() const { return rect(width_ - 352, nav_top_ + toolbar_height + xs, 340, control_height); }
-void Chrome::layout(bool find, bool fullscreen, bool horizontal, bool collapsed) {
+Chrome::Box Chrome::home_search_box() const {
+    const float available = width_ - content_left_;
+    const float w = std::min(676.f, std::max(0.f, available - 2 * xl));
+    const float margin = std::clamp(std::floor((height_ - top_ - 300) * .22f / grid) * grid, 20.f, 112.f);
+    return rect(content_left_ + (available - w) / 2, top_ + margin + 72, w, 52);
+}
+void Chrome::layout(bool find, bool fullscreen, bool horizontal, bool collapsed, bool home, bool store_bar) {
     RECT bounds{};
     GetClientRect(window_, &bounds);
     width_ = float(bounds.right) * 96.f / dpi_;
@@ -85,7 +100,8 @@ void Chrome::layout(bool find, bool fullscreen, bool horizontal, bool collapsed)
     sidebar_ = !fullscreen && !horizontal && !compact_ && !collapsed;
     content_left_ = sidebar_ ? rail_width : 0;
     nav_top_ = horizontal ? horizontal_height : 0;
-    top_ = fullscreen ? 0 : nav_top_ + toolbar_height + (find ? find_height : 0);
+    store_bar_ = store_bar && !fullscreen;
+    top_ = fullscreen ? 0 : nav_top_ + toolbar_height + (find ? find_height : 0) + (store_bar_ ? store_bar_height : 0);
     if (IsRectEmpty(&bounds)) return;
     auto position = [&](HWND control, Box r, bool visible) {
         if (visible) {
@@ -104,6 +120,8 @@ void Chrome::layout(bool find, bool fullscreen, bool horizontal, bool collapsed)
     position(address_, {omni.left + 36, omni.top + 6, omni.right - 36, omni.bottom - 5}, !fullscreen);
     auto bar = find_box();
     position(find_edit_, {bar.left + md, bar.top + 6, bar.left + 176, bar.bottom - 5}, !fullscreen && find);
+    auto search = home_search_box();
+    position(home_edit_, {search.left + 47, search.top + 17, search.right - 58, search.top + 38}, home);
 }
 RECT Chrome::content_rect() const {
     RECT r{};
@@ -186,7 +204,9 @@ void Chrome::toolbar(const ChromeModel& m) {
     else button(rect(width_-136,y+8,32,32),Icon::all_tabs,AllTabs,L"All tabs");
     button(rect(width_-104,y+8,32,32),Icon::gaming,ToggleGaming,L"Gaming Mode",true,m.gaming);
     button(rect(width_-72,y+8,32,32),Icon::performance,ShowPerformance,L"Performance (Ctrl+Shift+P)",true,m.panel==Panel::Performance);
-    button(rect(width_-40,y+8,32,32),Icon::menu,Menu,L"Still menu (F10)");
+    button(rect(width_-40,y+8,32,32),Icon::menu,Menu,
+        m.update_pending ? L"Still update available (F10)" : L"Still menu (F10)");
+    if (m.update_pending) painter_.fill(rect(width_-15, y+9, 6, 6), p.accent, 3);
     if (m.find) {
         const auto find = find_box();
         painter_.field(find,{.focused=GetFocus()==find_edit_});
@@ -194,6 +214,21 @@ void Chrome::toolbar(const ChromeModel& m) {
         button(rect(find.right-88,find.top+4,24,24),Icon::up,FindPrevious,L"Previous match (Shift+F3)");
         button(rect(find.right-60,find.top+4,24,24),Icon::down,FindNext,L"Next match (F3)");
         button(rect(find.right-32,find.top+4,24,24),Icon::dismiss,HideFind,L"Close find (Esc)");
+    }
+    if (store_bar_) {
+        const float strip_y = top_ - store_bar_height;
+        painter_.fill(rect(0, strip_y, width_, store_bar_height), p.chrome);
+        painter_.line(0, strip_y + .5f, width_, strip_y + .5f, p.border);
+        const float action_width = 130;
+        const auto status = rect(lg, strip_y, width_ - action_width - 3 * lg, store_bar_height);
+        if (m.store_detail.empty()) painter_.text(L"Chrome Web Store", status, Text::body_strong, p.text);
+        else painter_.text(m.store_detail, status, Text::body, p.text);
+        const auto action = rect(width_ - action_width - lg, strip_y + 5, action_width, 29);
+        if (!m.store_action.empty()) {
+            painter_.button(action, m.store_action, Icon::count, state(m.store_command, m.store_command != 0),
+                m.store_command == AddListingExtension ? Surface::accent : Surface::outlined);
+            hit(action, m.store_command, m.store_action, m.store_command != 0);
+        }
     }
     painter_.line(0,top_-.5f,width_,top_-.5f,p.border);
 }
@@ -331,6 +366,8 @@ void Chrome::body(const ChromeModel& m) {
             const float thumb = std::min(rail,std::max(16.f,rail*float(visible)/float(m.rows.size())));
             painter_.fill(rect(right+8,panel_top_+(rail-thumb)*panel_scroll_/limit,4,thumb),p.border,2);
         }
+    } else if (m.new_tab_page) {
+        new_tab_page(m);
     } else if (m.drawing_home) {
         const float center = content_left_ + available*.5f;
         const float y = top_+std::max(32.f,std::floor((height_-top_-152)*.40f/grid)*grid);
@@ -353,31 +390,134 @@ void Chrome::body(const ChromeModel& m) {
     }
 }
 
+void Chrome::new_tab_page(const ChromeModel& m) {
+    const auto p = painter_.colors();
+    const auto search = home_search_box();
+    const float center = (search.left + search.right) / 2;
+    const float brand_y = search.top - 72;
+    const auto indigo = hex(0x5145b3);
+    if (!p.high_contrast) {
+        const auto tint = mix(p.canvas, indigo, m.dark ? .24f : .11f);
+        painter_.wash(rect(content_left_, top_, width_ - content_left_, height_ - top_),
+            {center, brand_y + 31}, std::max(280.f, std::min(720.f, (width_ - content_left_) * .59f)), 270, tint);
+    }
+
+    const auto mark = rect(center - (m.private_mode ? 168 : 65), brand_y + 4, 48, 48);
+    const auto mark_fill = p.high_contrast ? p.accent : indigo;
+    const auto mark_ink = p.high_contrast ? p.on_accent : hex(0xffffff);
+    painter_.fill(mark, mark_fill, 13);
+    if (m.private_mode) {
+        painter_.icon(Icon::private_view, mark, mark_ink, 29);
+        painter_.text(L"Private browsing", rect(mark.right + lg, brand_y, 286, 56), Text::display, p.text);
+    } else {
+        const std::array<D2D1_POINT_2F, 4> points{{
+            {mark.left + 12, mark.top + 34}, {mark.left + 22, mark.top + 20},
+            {mark.left + 29, mark.top + 27}, {mark.left + 37, mark.top + 15}}};
+        for (size_t i = 1; i < points.size(); ++i)
+            painter_.line(points[i-1].x, points[i-1].y, points[i].x, points[i].y, mark_ink, 3.6f);
+        for (const auto point : points)
+            painter_.fill(rect(point.x - 1.8f, point.y - 1.8f, 3.6f, 3.6f), mark_ink, 1.8f);
+        painter_.text(L"Still", rect(mark.right + lg, brand_y, 82, 56), Text::display, p.text);
+    }
+
+    const bool focus = GetFocus() == home_edit_;
+    painter_.fill(search, p.control, 22);
+    painter_.outline(search, focus ? p.focus : p.border, 22, focus ? 1.6f : 1.f);
+    if (keyboard_ == FocusHomeSearch) painter_.focus(search);
+    painter_.icon(Icon::search, rect(search.left + 13, search.top, 24, 52), p.muted, 19);
+    hit(search, FocusHomeSearch, L"Search or enter an address");
+    button(rect(search.right - 45, search.top + 10, 32, 32), Icon::forward,
+        HomeSearchGo, L"Go (Enter)");
+
+    if (m.private_mode) return;
+    constexpr float cell = 85, stride = 92, shortcut_row_height = 70;
+    const auto count = m.home_shortcuts.size();
+    const auto total = count + (count < home_shortcut_limit ? 1 : 0);
+    const auto columns = size_t(std::max(1.f, std::floor((width_ - content_left_ - 2 * lg) / stride)));
+    for (size_t first = 0; first < total; first += columns) {
+        const auto length = std::min(columns, total - first);
+        const auto left = center - (cell + stride * float(length - 1)) / 2;
+        const float top = search.bottom + 22 + shortcut_row_height * float(first / columns);
+        for (size_t offset = 0; offset < length; ++offset) {
+            const auto i = first + offset;
+            const float x = left + stride * float(offset);
+            if (i == count) {
+                const auto add = rect(x + (cell - 40) / 2, top + 3, 40, 40);
+                const auto appearance = state(AddHomeShortcut, m.can_add_home_shortcut);
+                painter_.fill(add, mix(p.control, p.hover, appearance.hover), 12);
+                painter_.outline(add, appearance.focused ? p.focus : p.border, 12);
+                painter_.icon(Icon::add, add, appearance.enabled ? p.accent : p.disabled, 19);
+                if (appearance.focused) painter_.focus(add);
+                hit(add, AddHomeShortcut, L"Add shortcut", m.can_add_home_shortcut);
+                continue;
+            }
+            const auto& label = m.home_shortcuts[i];
+            const int open = OpenHomeShortcut + int(i), menu = HomeShortcutMenu + int(i);
+            const auto bounds = rect(x, top, cell, 67);
+            const auto tile = rect(x + (cell - 46) / 2, top, 46, 46);
+            const auto appearance = state(open);
+            const auto hover = std::max(appearance.hover, hover_.value(menu));
+            const auto accent = p.high_contrast ? p.accent : mix(p.accent, indigo, i % 2 ? .25f : .50f);
+            const auto fill = p.high_contrast ? p.control : mix(p.control, accent, .12f + .17f * hover);
+            painter_.fill(tile, appearance.pressed ? p.pressed : fill, 13);
+            painter_.outline(tile, p.border, 13);
+            const wchar_t letter = label.empty() ? L'\0' : wchar_t(std::towupper(label.front()));
+            if (letter && (letter < 0xd800 || letter > 0xdfff)) painter_.text({&letter, 1}, tile, Text::title, p.text, true);
+            else painter_.icon(Icon::globe, tile, p.muted, 23);
+            painter_.text(label, rect(x, top + 48, cell, 19), Text::caption, p.text, true);
+            if (appearance.focused) painter_.focus(bounds);
+            hit(bounds, open, label);
+            const auto actions = rect(x + cell - 25, top - 1, 23, 23);
+            if (hover > 0 || appearance.focused || keyboard_ == menu) {
+                painter_.fill(actions, p.control, 6);
+                painter_.button(actions, Icon::menu, state(menu));
+            }
+            hit(actions, menu, L"Shortcut options");
+        }
+    }
+}
+
 void Chrome::invalidate() { InvalidateRect(window_, nullptr, FALSE); }
+void Chrome::show_hint() {
+    const auto target = std::find_if(hits_.begin(), hits_.end(), [&](const Hit& hit) {
+        return hit.command == hover_.command();
+    });
+    if (target == hits_.end() || target->hint.empty()) return;
+    if (!tooltip_) {
+        tooltip_ = CreateWindowExW(0, L"STATIC", nullptr, WS_CHILD | WS_BORDER | SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX,
+            0, 0, 0, 0, window_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!tooltip_) return;
+        SetWindowSubclass(tooltip_, hint_proc, 1, 0);
+    }
+    SendMessageW(tooltip_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), FALSE);
+    SetWindowTextW(tooltip_, target->hint.c_str());
+    const float width = std::min(width_ - 12, std::clamp(float(target->hint.size()) * 7 + 20, 72.f, 320.f));
+    const float x = std::clamp((target->rect.left + target->rect.right - width) / 2, 6.f, width_ - width - 6);
+    const float y = target->rect.bottom + 30 < height_ ? target->rect.bottom + 4 : target->rect.top - 28;
+    const auto px = [&](float value) { return int(std::round(value * dpi_ / 96.f)); };
+    SetWindowPos(tooltip_, HWND_TOP, px(x), px(y), px(width), px(24), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
 void Chrome::hover(int command) {
     if (!hover_.set(command,motion_)) return;
-    if (motion_) SetTimer(window_,chrome_motion_timer,16,nullptr);
-    if (!tooltip_ && command) {
-        tooltip_ = CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,
-            CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,window_,nullptr,GetModuleHandleW(nullptr),nullptr);
-        tool_.cbSize = sizeof(tool_);
-        tool_.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-        tool_.hwnd = window_;
-        tool_.uId = reinterpret_cast<UINT_PTR>(window_);
-        tool_.lpszText = const_cast<wchar_t*>(L"");
-        SendMessageW(tooltip_,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool_));
-    }
-    if (tooltip_) {
-        const auto info = std::find_if(hits_.begin(),hits_.end(),[&](const Hit& target) { return target.command == command; });
-        hint_ = info == hits_.end() ? L"" : info->hint;
-        SendMessageW(tooltip_,TTM_POP,0,0);
-        tool_.lpszText = hint_.data();
-        SendMessageW(tooltip_,TTM_UPDATETIPTEXTW,0,reinterpret_cast<LPARAM>(&tool_));
-    }
+    if (tooltip_) ShowWindow(tooltip_, SW_HIDE);
+    hint_at_ = command ? GetTickCount64() + 520 : 0;
+    if (hover_.running()) SetTimer(window_, chrome_motion_timer, 16, nullptr);
+    else if (hint_at_) SetTimer(window_, chrome_motion_timer, 520, nullptr);
+    else KillTimer(window_, chrome_motion_timer);
     invalidate();
 }
 void Chrome::motion_tick() {
-    if (!hover_.running()) KillTimer(window_,chrome_motion_timer);
+    if (hint_at_ && GetTickCount64() >= hint_at_) {
+        hint_at_ = 0;
+        if (!pressed_) show_hint();
+    }
+    if (!hover_.running()) {
+        if (hint_at_) {
+            const auto now = GetTickCount64();
+            SetTimer(window_, chrome_motion_timer, UINT(hint_at_ > now ? hint_at_ - now : 1), nullptr);
+        } else KillTimer(window_, chrome_motion_timer);
+    }
     invalidate();
 }
 void Chrome::mouse_move(int x, int y) {
@@ -390,6 +530,7 @@ void Chrome::mouse_move(int x, int y) {
 }
 void Chrome::leave() { hover(0); }
 void Chrome::press(int x, int y) {
+    if (tooltip_) ShowWindow(tooltip_, SW_HIDE);
     clear_focus();
     pressed_ = at(x,y);
     if (pressed_) SetCapture(window_);
@@ -436,6 +577,13 @@ void Chrome::advance_focus(bool backwards, bool reset) {
     }
     invalidate();
 }
+void Chrome::focus_control(int command) {
+    const auto target = std::find_if(hits_.begin(), hits_.end(), [command](const Hit& entry) {
+        return entry.command == command && entry.enabled;
+    });
+    if (target != hits_.end()) { keyboard_ = command; invalidate(); }
+    else advance_focus(false, true);
+}
 void Chrome::clear_focus() { if (std::exchange(keyboard_,0)) invalidate(); }
 POINT Chrome::anchor(int command) const {
     for (const auto& item : hits_)
@@ -448,67 +596,4 @@ POINT Chrome::screen_point(int x, int y) const {
     return p;
 }
 
-namespace {
-struct InputState {
-    const wchar_t* label{};
-    std::wstring initial;
-    std::optional<std::wstring> result;
-    int limit{};
-};
-INT_PTR CALLBACK input_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* state = reinterpret_cast<InputState*>(GetWindowLongPtrW(win, DWLP_USER));
-    if (msg == WM_INITDIALOG) {
-        state = reinterpret_cast<InputState*>(lp);
-        SetWindowLongPtrW(win, DWLP_USER, lp);
-        SetDlgItemTextW(win, 101, state->label);
-        SetDlgItemTextW(win, 102, state->initial.c_str());
-        SendDlgItemMessageW(win, 102, EM_SETLIMITTEXT, state->limit, 0);
-        SetFocus(GetDlgItem(win, 102));
-        SendDlgItemMessageW(win, 102, EM_SETSEL, 0, -1);
-        return FALSE;
-    }
-    if (state && msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
-        if (LOWORD(wp) == IDOK) state->result = window_text(GetDlgItem(win, 102));
-        EndDialog(win, LOWORD(wp));
-        return TRUE;
-    }
-    if (msg == WM_CLOSE) { EndDialog(win, IDCANCEL); return TRUE; }
-    return FALSE;
-}
-struct DialogTemplate {
-    std::vector<WORD> words;
-    void short_value(int value) { words.push_back(WORD(value)); }
-    void long_value(DWORD value) { short_value(LOWORD(value)); short_value(HIWORD(value)); }
-    void string(const wchar_t* value) {
-        for (; *value; ++value) short_value(*value);
-        short_value(0);
-    }
-    void control(DWORD style, int x, int y, int cx, int cy, int id, int type, const wchar_t* title) {
-        if (words.size() % 2) short_value(0);
-        long_value(style | WS_CHILD | WS_VISIBLE);
-        long_value(0);
-        for (auto n : {x, y, cx, cy, id, 0xffff, type}) short_value(n);
-        string(title);
-        short_value(0);
-    }
-};
-}
-std::optional<std::wstring> edit_dialog(HWND owner, const wchar_t* title, const wchar_t* label,
-    std::wstring initial, int limit) {
-    InputState state{label, std::move(initial), {}, limit};
-    DialogTemplate layout;
-    layout.long_value(WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP);
-    layout.long_value(0);
-    for (auto n : {4, 0, 0, 274, 82, 0, 0}) layout.short_value(n);
-    layout.string(title);
-    layout.short_value(9);
-    layout.string(L"Segoe UI Variable Text");
-    layout.control(SS_LEFT, 12, 10, 250, 18, 101, 0x82, L"");
-    layout.control(WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 12, 31, 250, 14, 102, 0x81, L"");
-    layout.control(WS_TABSTOP | BS_DEFPUSHBUTTON, 151, 56, 52, 15, IDOK, 0x80, L"Save");
-    layout.control(WS_TABSTOP | BS_PUSHBUTTON, 210, 56, 52, 15, IDCANCEL, 0x80, L"Cancel");
-    DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<const DLGTEMPLATE*>(layout.words.data()),
-        owner, input_proc, reinterpret_cast<LPARAM>(&state));
-    return std::move(state.result);
-}
 } // namespace still

@@ -1,5 +1,7 @@
 #include "browser.hpp"
 #include "chrome.hpp"
+#include "prompt.hpp"
+#include "updates.hpp"
 #include <knownfolders.h>
 #include <algorithm>
 #include <charconv>
@@ -72,17 +74,6 @@ std::wstring decimal(double value, const wchar_t* format) {
     swprintf(text, std::size(text), format, value);
     return text;
 }
-std::optional<int> number(HWND owner, const wchar_t* title, const wchar_t* label, int initial, int maximum) {
-    auto answer = edit_dialog(owner, title, label, std::to_wstring(initial), 7);
-    if (!answer) return {};
-    if (!answer->empty() && std::all_of(answer->begin(), answer->end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
-        const int value = std::stoi(*answer);
-        if (value <= maximum) return value;
-    }
-    MessageBoxW(owner, (L"Enter a whole number from 0 to " + std::to_wstring(maximum) + L".").c_str(),
-        title, MB_OK | MB_ICONINFORMATION);
-    return {};
-}
 void reveal(HWND parent, const fs::path& path) {
     if (!fs::exists(path)) return;
     PIDLIST_ABSOLUTE item{};
@@ -94,7 +85,7 @@ void reveal(HWND parent, const fs::path& path) {
 }
 
 void Browser::command(int choice) {
-    if (!choice || closing_) return;
+    if (!choice || closing_ || prompt_open()) return;
     if (choice >= PanelSecondary) { panel_action(size_t(choice - PanelSecondary), true); return; }
     if (choice >= PanelRow) { panel_action(size_t(choice - PanelRow), false); return; }
     if (choice >= TabMenu) { show_menu(choice, chrome_->anchor(SelectTab + choice - TabMenu)); return; }
@@ -111,12 +102,23 @@ void Browser::command(int choice) {
         }
         return;
     }
+    if (choice >= HomeShortcutMenu) {
+        const auto index = size_t(choice - HomeShortcutMenu);
+        show_home_shortcut_menu(index, chrome_->anchor(choice));
+        return;
+    }
+    if (choice >= OpenHomeShortcut) {
+        const auto index = size_t(choice - OpenHomeShortcut);
+        if (new_tab_page() && index < home_shortcuts_.size()) navigate(home_shortcuts_[index].url);
+        return;
+    }
     auto* item = selected();
     switch (choice) {
     case ImportPasswords: import_passwords(); break;
     case FillSavedLogin: request_saved_login(); break;
     case ShowExtensions: if (!launch_.private_mode) set_panel(Panel::Extensions); break;
     case LoadExtension: load_extension(); break;
+    case AddListingExtension: install_listing_extension(); break;
     case InstallStoreExtension: install_store_extension(); break;
     case BrowseExtensionStore: new_tab(L"https://chromewebstore.google.com/"); break;
     case SetDefaultBrowser:
@@ -159,8 +161,26 @@ void Browser::command(int choice) {
         SetFocus(address_);
         SendMessageW(address_, EM_SETSEL, 0, -1);
         break;
+    case FocusHomeSearch:
+        if (new_tab_page()) { chrome_->clear_focus(); SetFocus(home_edit_); }
+        break;
+    case HomeSearchGo:
+        if (new_tab_page() && GetWindowTextLengthW(home_edit_))
+            navigate(address_to_url(window_text(home_edit_), prefs_.search));
+        else if (new_tab_page()) SetFocus(home_edit_);
+        break;
+    case AddHomeShortcut: edit_home_shortcut({}); break;
+    case HomeSearchTab:
+        if (GetKeyState(VK_SHIFT) < 0) command(FocusAddress);
+        else {
+            SetFocus(window_);
+            chrome_->focus_control(home_shortcuts_.empty() ? AddHomeShortcut : OpenHomeShortcut);
+        }
+        break;
     case CycleFocus:
-        if (GetFocus() == address_) {
+        if (GetFocus() == address_ && new_tab_page()) command(FocusHomeSearch);
+        else if (GetFocus() == home_edit_) command(HomeSearchTab);
+        else if (GetFocus() == address_) {
             SetFocus(window_);
             chrome_->advance_focus(false, true);
         } else if (GetFocus() == window_ && chrome_->focused_command()) {
@@ -208,6 +228,11 @@ void Browser::command(int choice) {
         break;
     case FocusTabMenu: {
         const int control = chrome_->focused_command();
+        if (GetFocus() == window_ && control >= OpenHomeShortcut && control < OpenPinned) {
+            const auto index = control - (control >= HomeShortcutMenu ? HomeShortcutMenu : OpenHomeShortcut);
+            show_home_shortcut_menu(size_t(index), chrome_->anchor(control));
+            break;
+        }
         const auto index = GetFocus() == window_ && control >= SelectTab && control < TabMenu
             ? size_t(control - (control >= TabClose ? TabClose : SelectTab)) : selected_index();
         show_menu(TabMenu + int(index), chrome_->anchor(SelectTab + int(index)));
@@ -237,13 +262,15 @@ void Browser::command(int choice) {
         if (find_visible_) { hide_find(); focus_web(); }
         else if (panel_ != Panel::None) set_panel(Panel::None);
         else if (fullscreen_) full_screen(false);
-        else if (address_focus_) { sync_address(true); focus_web(); }
+        else if (address_focus_ || GetFocus() == home_edit_) { sync_address(true); focus_web(); }
         break;
     case ShowBookmarks: set_panel(Panel::Bookmarks); break;
     case ShowHistory: set_panel(Panel::History); break;
     case ShowDownloads: set_panel(Panel::Downloads); break;
     case ShowPermissions: set_panel(Panel::Permissions); break;
+    case OpenUpdateSettings:
     case ShowSettings: set_panel(Panel::Settings); break;
+    case BrowserUpdate: update_action(); break;
     case ShowPerformance: set_panel(Panel::Performance); break;
     case ClosePanel: set_panel(Panel::None); break;
     case ToggleGaming:
@@ -262,7 +289,7 @@ void Browser::command(int choice) {
         refresh();
         break;
     case EditGameList:
-        if (auto value = edit_dialog(window_, L"Automatic Gaming Mode",
+        if (auto value = edit_value(L"Automatic Gaming Mode",
             L"Enter executable names separated by commas, such as Game.exe. Clear to turn off.",
             prefs_.game_executables, 260)) {
             prefs_.game_executables = *value;
@@ -297,7 +324,7 @@ void Browser::command(int choice) {
         sync_theme();
         break;
     case SetBudget:
-        if (auto answer = number(window_, L"Memory target", L"Whole MiB of private commit. Enter 0 to turn off the target.",
+        if (auto answer = edit_number(L"Memory target", L"Whole MiB of private commit. Enter 0 to turn off the target.",
             prefs_.memory_mib, 16384)) {
             prefs_.memory_mib = *answer;
             save_preferences();
@@ -306,7 +333,7 @@ void Browser::command(int choice) {
         }
         break;
     case SetSleep:
-        if (auto answer = number(window_, L"Inactive tabs", L"Minutes before eligible tabs can sleep. Enter 0 to turn off idle sleep.",
+        if (auto answer = edit_number(L"Inactive tabs", L"Minutes before eligible tabs can sleep. Enter 0 to turn off idle sleep.",
             prefs_.sleep_minutes, 120)) {
             prefs_.sleep_minutes = *answer;
             save_preferences();
@@ -328,14 +355,11 @@ void Browser::command(int choice) {
         break;
     case SearchEngine: {
         enum { Google = 1, DuckDuckGo, Bing, Brave, Custom };
-        HMENU popup = CreatePopupMenu();
-        const std::pair<int, const wchar_t*> engines[] = {{Google, L"Google"}, {DuckDuckGo, L"DuckDuckGo"},
-            {Bing, L"Bing"}, {Brave, L"Brave Search"}, {Custom, L"Custom URL…"}};
-        for (const auto& [id, name] : engines) AppendMenuW(popup, MF_STRING, UINT_PTR(id), name);
-        POINT pt{};
-        GetCursorPos(&pt);
-        int selection = int(TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, window_, nullptr));
-        DestroyMenu(popup);
+        PromptSpec menu;
+        menu.anchor = chrome_->anchor(SearchEngine);
+        menu.items = {{Google, L"Google"}, {DuckDuckGo, L"DuckDuckGo"}, {Bing, L"Bing"},
+            {Brave, L"Brave Search"}, {Custom, L"Custom URL…"}};
+        const int selection = ask(std::move(menu)).action;
         if (selection == Custom) { command(EditCustomSearch); break; }
         const wchar_t* urls[]{nullptr, L"https://www.google.com/search?q=%s", L"https://duckduckgo.com/?q=%s",
             L"https://www.bing.com/search?q=%s", L"https://search.brave.com/search?q=%s"};
@@ -347,7 +371,7 @@ void Browser::command(int choice) {
         break;
     }
     case EditCustomSearch:
-        if (auto answer = edit_dialog(window_, L"Custom search engine",
+        if (auto answer = edit_value(L"Custom search engine",
             L"HTTPS search URL with %s where the search terms go.", prefs_.search, 2048)) {
             if (!valid_search(*answer)) { status(L"Use a valid HTTPS URL with one %s placeholder"); break; }
             prefs_.search = std::move(*answer);
@@ -357,7 +381,7 @@ void Browser::command(int choice) {
         break;
     case ClearList:
         if (panel_ == Panel::History && store_ &&
-            MessageBoxW(window_, L"Clear Still's browsing history?", L"Still", MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+            confirm(L"Clear browsing history?", L"This removes the pages in Still’s history.", L"Clear history")) {
             store_->clear(Collection::History);
             refresh_panel();
         }
@@ -372,7 +396,7 @@ void Browser::command(int choice) {
             const auto origin = web_origin(item->url);
             const auto message = origin + (origin.starts_with(L"https://") ? L"\n\nHTTPS address"
                 : L"\n\nHTTP address · connection can be read or modified in transit");
-            MessageBoxW(window_, message.c_str(), L"Page address · Still", MB_OK | MB_ICONINFORMATION);
+            inform(L"Page address", message);
         }
         break;
     }
@@ -380,26 +404,26 @@ void Browser::command(int choice) {
 
 void Browser::mouse_menu(int choice, POINT pt) { show_menu(choice, pt); }
 void Browser::show_menu(int choice, POINT pt) {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    auto add = [&](int id, const wchar_t* title, UINT flags = 0) {
-        AppendMenuW(menu, MF_STRING | flags, UINT_PTR(id), title);
+    PromptSpec menu;
+    menu.anchor = pt;
+    auto add = [&](int id, std::wstring_view title, UINT flags = 0) {
+        const auto split = title.find(L'\t');
+        const auto hint = split == std::wstring_view::npos ? std::wstring_view{} : title.substr(split + 1);
+        menu.items.push_back({id, std::wstring(title.substr(0, split)), std::wstring(hint),
+            !(flags & MF_GRAYED), bool(flags & MF_CHECKED)});
     };
-    auto separator = [&] { AppendMenuW(menu, MF_SEPARATOR, 0, nullptr); };
+    auto separator = [&] { menu.items.push_back({}); };
     if (choice == AllTabs) {
         for (size_t i = 0; i < tabs_.size(); ++i) {
             auto title = tabs_[i].title;
             if (title.size() > 64) title = title.substr(0, 63) + L"…";
-            std::wstring safe;
-            for (auto c : title) { if (c == L'&') safe.push_back(c); safe.push_back(c); }
-            add(SelectTab + int(i), safe.c_str(), i == selected_index() ? MF_CHECKED : 0);
+            add(SelectTab + int(i), title, i == selected_index() ? MF_CHECKED : 0);
         }
         int pinned{};
         for (const auto& site : bookmarks_) if ((site.detail & bookmark_pinned) && pinned < 16) {
             if (!pinned) separator();
             auto label = L"Pinned: " + (site.label.empty() ? web_origin(site.url) : site.label);
-            for (size_t i = 0; (i = label.find(L'&', i)) != std::wstring::npos; i += 2) label.insert(i,1,L'&');
-            add(OpenPinned + pinned++, label.c_str());
+            add(OpenPinned + pinned++, label);
         }
     } else if (choice >= TabMenu && size_t(choice - TabMenu) < tabs_.size()) {
         menu_tab_ = choice - TabMenu;
@@ -432,16 +456,74 @@ void Browser::show_menu(int choice, POINT pt) {
             prefs_.sidebar_collapsed ? L"Show sidebar" : L"Hide sidebar");
         add(ToggleGaming, L"Gaming Mode", gaming_ ? MF_CHECKED : 0);
         add(ShowPerformance, L"Performance\tCtrl+Shift+P");
+        if (updates_ && updates_->attention()) add(OpenUpdateSettings,
+            updates_->state() == UpdateState::ready ? L"Update ready to install" : L"Still update available");
         add(ShowSettings, L"Settings");
         separator();
         add(Exit, L"Exit\tAlt+F4");
     }
-    int action = int(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN, pt.x, pt.y,
-        0, window_, nullptr));
-    DestroyMenu(menu);
-    command(action);
+    command(ask(std::move(menu)).action);
     menu_tab_ = -1;
 }
+void Browser::edit_home_shortcut(std::optional<size_t> index) {
+    if (launch_.private_mode || !new_tab_page() || !store_ || !startup_complete_ || storage_failed_) return;
+    if (index && *index >= home_shortcuts_.size()) return;
+    if (!index && home_shortcuts_.size() >= home_shortcut_limit) return;
+    const auto before = index ? std::optional(home_shortcuts_[*index]) : std::nullopt;
+    PromptSpec spec;
+    spec.title = before ? L"Edit shortcut" : L"Add shortcut";
+    spec.fields = {{L"Name (optional)", before ? before->label : L"", 100},
+        {L"Website address", before ? before->url : L""}};
+    spec.buttons = {{IDCANCEL, L"Cancel"}, {IDOK, L"Save"}};
+    spec.initial_field = before ? 0 : 1;
+    spec.primary = spec.enter = IDOK;
+    spec.validate = [this, before](const auto& fields) -> std::wstring {
+        const auto url = shortcut_address(fields[1]);
+        if (url.empty()) return L"Enter a valid website address.";
+        for (const auto& shortcut : home_shortcuts_)
+            if (shortcut.url == url && (!before || before->url != url))
+                return L"That site is already on this page.";
+        return {};
+    };
+    auto reply = ask(std::move(spec));
+    if (reply.action != IDOK || closing_ || !new_tab_page()) return;
+    auto url = shortcut_address(std::move(reply.values[1]));
+    auto name = std::move(reply.values[0]);
+    const auto first = name.find_first_not_of(L" \t");
+    if (first == std::wstring::npos) {
+        name = web_origin(url);
+        name.erase(0, name.find(L"://") + 3);
+        if (name.starts_with(L"www.")) name.erase(0, 4);
+    } else name = name.substr(first, name.find_last_not_of(L" \t") - first + 1);
+    Record item{std::move(url), std::move(name), 0};
+    if (index && *index < home_shortcuts_.size() && home_shortcuts_[*index].url == before->url) {
+        store_->update_home_shortcut(before->url, item);
+        home_shortcuts_[*index] = std::move(item);
+    } else if (!index) {
+        store_->put(Collection::HomeShortcuts, item);
+        home_shortcuts_.push_back(std::move(item));
+    }
+    status(L"");
+}
+
+void Browser::show_home_shortcut_menu(size_t index, POINT at) {
+    if (!new_tab_page() || index >= home_shortcuts_.size()) return;
+    const auto url = home_shortcuts_[index].url;
+    PromptSpec menu;
+    menu.anchor = at;
+    menu.items = {{1, L"Edit shortcut…"}, {2, L"Remove shortcut"}};
+    const auto action = ask(std::move(menu)).action;
+    if (!new_tab_page() || !store_ || storage_failed_ || index >= home_shortcuts_.size() ||
+        home_shortcuts_[index].url != url) return;
+    if (action == 1) edit_home_shortcut(index);
+    else if (action == 2) {
+        store_->erase(Collection::HomeShortcuts, home_shortcuts_[index].url);
+        home_shortcuts_.erase(home_shortcuts_.begin() + static_cast<ptrdiff_t>(index));
+        chrome_->clear_focus();
+        status(L"");
+    }
+}
+
 void Browser::set_panel(Panel panel) {
     if (panel == panel_) return;
     if (launch_.private_mode && (panel == Panel::Bookmarks || panel == Panel::History)) {
@@ -452,10 +534,7 @@ void Browser::set_panel(Panel panel) {
     hide_find();
     if (panel_ == Panel::Performance) KillTimer(window_, DashboardTimer);
     if (panel_ == Panel::Extensions && !extensions_busy_) close_extensions();
-    if (panel == Panel::Extensions && !extensions_busy_) {
-        const auto* tab = selected();
-        store_extension_id_ = tab ? chrome_store_id(tab->url) : std::wstring{};
-    }
+    if (panel == Panel::Extensions && !extensions_busy_) store_extension_id_ = selected_store_id();
     panel_ = panel;
     panel_records_.clear();
     if (panel_ == Panel::Performance) {
@@ -539,6 +618,7 @@ std::vector<Row> Browser::rows() {
                 launch_.private_mode ? 0 : SetDefaultBrowser},
             {L"Import passwords", L"Choose a Firefox passwords CSV", importing_passwords_ ? L"Importing…" : L"Import",
                 launch_.private_mode || importing_passwords_ ? 0 : ImportPasswords},
+            update_row(),
             {L"Extensions", L"Load and manage unpacked browser extensions", L"Open", launch_.private_mode ? 0 : ShowExtensions},
             {L"Search engine", web_origin(search), L"Change", SearchEngine},
             {L"Tracker and ad blocking", L"Block requests to common third-party advertising hosts",
@@ -635,6 +715,21 @@ ChromeModel Browser::model() {
     m.find_count = find_count_;
     m.active_index = selected_index();
     m.address_focus = address_focus_;
+    m.update_pending = updates_ && updates_->attention();
+    if (store_bar_visible()) {
+        const auto id = selected_store_id();
+        const bool installed = std::any_of(extensions_.begin(), extensions_.end(), [&](const auto& entry) {
+            return entry.id == id;
+        });
+        if (extensions_busy_ || extension_context_pending_) m.store_action = L"Working…";
+        else if (installed) { m.store_action = L"Manage"; m.store_command = ShowExtensions; }
+        else { m.store_action = L"Add to Still"; m.store_command = AddListingExtension; }
+        if (store_extension_id_ == id) m.store_detail = extension_status_;
+    }
+    m.new_tab_page = new_tab_page();
+    m.can_add_home_shortcut = m.new_tab_page && !m.private_mode && startup_complete_ && !storage_failed_;
+    if (m.new_tab_page && !m.private_mode)
+        for (const auto& shortcut : home_shortcuts_) m.home_shortcuts.push_back(shortcut.label);
     m.status = status_;
     if (storage_failed_ && m.status.empty()) m.status = L"Local storage unavailable";
     for (const auto& item : tabs_)

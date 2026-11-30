@@ -29,7 +29,7 @@ constexpr std::array<BYTE, 32> publisher_hash{
     0x14, 0x53, 0x92, 0x86, 0x7e, 0xa8, 0x36, 0x63, 0x67, 0xcf};
 
 void require(bool valid, const char* message) {
-    if (!valid) throw std::runtime_error(message);
+    if (!valid) throw StoreExtensionError(message);
 }
 
 std::vector<BYTE> download(const std::wstring& id, const std::wstring& runtime) {
@@ -57,7 +57,11 @@ std::vector<BYTE> download(const std::wstring& id, const std::wstring& runtime) 
         WinHttpReceiveResponse(request.get(), nullptr), "The store download failed");
     DWORD status{}, length = sizeof(status);
     require(WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        nullptr, &status, &length, nullptr) && status == 200, "The store did not return a public extension package");
+        nullptr, &status, &length, nullptr), "Could not read the Chrome Web Store response");
+    if (status == 204 || status == 404)
+        throw StoreExtensionError("The Chrome Web Store has no compatible public package for this extension.");
+    if (status != 200)
+        throw StoreExtensionError("Chrome Web Store download failed (HTTP " + std::to_string(status) + ").");
     std::vector<BYTE> bytes;
     std::array<BYTE, 32768> chunk{};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(35);
@@ -368,7 +372,8 @@ bool valid_chrome_store_id(std::wstring_view id) {
     return id.size() == 32 && std::all_of(id.begin(), id.end(), [](wchar_t c) { return c >= L'a' && c <= L'p'; });
 }
 
-std::wstring chrome_store_id(std::wstring_view url) {
+namespace {
+std::wstring listing_id(std::wstring_view url) {
     constexpr std::wstring_view prefix = L"https://chromewebstore.google.com/detail/";
     if (!url.starts_with(prefix)) return {};
     auto path = url.substr(prefix.size());
@@ -378,6 +383,54 @@ std::wstring chrome_store_id(std::wstring_view url) {
     if (delimiter == 0) return {};
     if (delimiter != std::wstring_view::npos) path.remove_prefix(delimiter + 1);
     return valid_chrome_store_id(path) ? std::wstring(path) : std::wstring{};
+}
+
+std::wstring decode_query_value(std::wstring_view encoded) {
+    const auto hex = [](wchar_t ch) -> int {
+        if (ch >= L'0' && ch <= L'9') return ch - L'0';
+        if (ch >= L'a' && ch <= L'f') return ch - L'a' + 10;
+        if (ch >= L'A' && ch <= L'F') return ch - L'A' + 10;
+        return -1;
+    };
+    std::wstring decoded;
+    decoded.reserve(encoded.size());
+    for (size_t i = 0; i < encoded.size(); ++i) {
+        auto ch = encoded[i];
+        if (ch == L'%') {
+            if (i + 2 >= encoded.size()) return {};
+            const int a = hex(encoded[i + 1]), b = hex(encoded[i + 2]);
+            if (a < 0 || b < 0) return {};
+            ch = wchar_t(16 * a + b);
+            i += 2;
+        }
+        if (ch == 0 || ch < 32 || ch == 127) return {};
+        decoded += ch;
+    }
+    return decoded;
+}
+}
+
+std::wstring chrome_store_id(std::wstring_view url) {
+    if (auto direct = listing_id(url); !direct.empty()) return direct;
+    // The public store can show a regional Google consent page before opening the listing.
+    constexpr std::wstring_view consent = L"https://consent.google.com/m?";
+    if (!url.starts_with(consent) || url.size() > 32768) return {};
+    auto query = url.substr(consent.size());
+    query = query.substr(0, query.find(L'#'));
+    std::wstring id;
+    bool found{};
+    while (!query.empty()) {
+        const auto separator = query.find(L'&');
+        const auto parameter = query.substr(0, separator);
+        if (parameter.starts_with(L"continue=")) {
+            if (found) return {};
+            found = true;
+            id = listing_id(decode_query_value(parameter.substr(9)));
+        }
+        if (separator == std::wstring_view::npos) break;
+        query.remove_prefix(separator + 1);
+    }
+    return id;
 }
 
 std::shared_ptr<StoreExtensionPackage> prepare_chrome_store_extension(
