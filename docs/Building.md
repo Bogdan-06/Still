@@ -1,6 +1,6 @@
 # Build Still
 
-Use Visual Studio Build Tools 2022 with Desktop development with C++, a Windows SDK, and CMake 3.25 or newer. CMake fetches pinned versions of the WebView2 SDK and SQLite.
+Use Visual Studio Build Tools 2022 with Desktop development with C++, a Windows SDK, and CMake 3.25 or newer. CMake fetches pinned versions of the WebView2 SDK, SQLite, miniz, and nlohmann/json.
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64

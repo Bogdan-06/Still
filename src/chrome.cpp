@@ -320,6 +320,7 @@ void Chrome::body(const ChromeModel& m) {
                 const bool permissions = m.panel == Panel::Permissions;
                 button(rect(right-36,y+10,28,32),permissions ? Icon::reload : Icon::remove,
                     PanelSecondary + line.command - PanelRow, permissions ? L"Reset permission" :
+                    m.panel == Panel::Extensions ? L"Remove extension" :
                     line.value == L"In progress" ? L"Cancel download" : L"Remove entry");
             }
             painter_.line(left+sm,y+panel_stride-.5f,right-sm,y+panel_stride-.5f,p.border);

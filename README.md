@@ -10,6 +10,8 @@ Open the downloaded file to start browsing. Requires Windows 10 or 11 and the [E
 - Pin sites you return to often. Still restores the selected page and loads other tabs when you open them.
 - Open the Performance panel to see memory and CPU use. Gaming Mode releases eligible background tabs sooner.
 - Use private windows for an isolated session, or choose between system, light, and dark appearance.
+- Install public Manifest V3 extensions from the Chrome Web Store. Open a listing and choose **⋯ → Extensions → Install from Chrome Web Store**. The same panel can load unpacked extensions.
+- Import Firefox passwords or open Still's Windows Default apps page from Settings.
 
 Still is written in C++ with Win32, Direct2D, and DirectWrite. WebView2 renders pages and SQLite stores local browser data.
 

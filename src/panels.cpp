@@ -5,10 +5,55 @@
 #include <charconv>
 #include <cwchar>
 #include <cwctype>
+#include <initializer_list>
 
 namespace still {
 namespace {
 constexpr UINT_PTR DashboardTimer = 3;
+bool write_registration(const wchar_t* path,
+    std::initializer_list<std::pair<const wchar_t*, std::wstring_view>> values) {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, nullptr, REG_OPTION_NON_VOLATILE,
+        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    const auto saved = std::all_of(values.begin(), values.end(), [key](const auto& entry) {
+        const auto& [name, value] = entry;
+        return RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.data()),
+            DWORD((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    });
+    RegCloseKey(key);
+    return saved;
+}
+
+bool register_browser() {
+    const auto path = executable();
+    if (path.empty()) return false;
+    const auto command = L"\"" + path.wstring() + L"\"";
+    const auto icon = command + L",0";
+    const auto open_url = command + L" --open-url \"%1\"";
+    constexpr auto progid = L"Still.Url";
+    constexpr auto capabilities = L"Software\\Clients\\StartMenuInternet\\Still\\Capabilities";
+    // Publish the app entry after its protocol handler and capabilities exist.
+    return write_registration(L"Software\\Classes\\Still.Url", {{nullptr, L"Still web link"}, {L"URL Protocol", L""}}) &&
+        write_registration(L"Software\\Classes\\Still.Url\\DefaultIcon", {{nullptr, icon}}) &&
+        write_registration(L"Software\\Classes\\Still.Url\\shell\\open\\command", {{nullptr, open_url}}) &&
+        write_registration(L"Software\\Clients\\StartMenuInternet\\Still", {{nullptr, L"Still"}}) &&
+        write_registration(L"Software\\Clients\\StartMenuInternet\\Still\\DefaultIcon", {{nullptr, icon}}) &&
+        write_registration(L"Software\\Clients\\StartMenuInternet\\Still\\shell\\open\\command", {{nullptr, command}}) &&
+        write_registration(capabilities, {{L"ApplicationName", L"Still"}, {L"ApplicationIcon", icon},
+            {L"ApplicationDescription", L"A lightweight Windows browser"}}) &&
+        write_registration(L"Software\\Clients\\StartMenuInternet\\Still\\Capabilities\\URLAssociations",
+            {{L"http", progid}, {L"https", progid}}) &&
+        write_registration(L"Software\\RegisteredApplications", {{L"Still", capabilities}});
+}
+
+bool open_default_settings(HWND owner) {
+    for (const auto uri : {L"ms-settings:defaultapps?registeredAppUser=Still", L"ms-settings:defaultapps"}) {
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(owner, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL)) > 32)
+            return true;
+    }
+    return false;
+}
+
 std::wstring permission_type(int kind) {
     switch (static_cast<COREWEBVIEW2_PERMISSION_KIND>(kind)) {
     case COREWEBVIEW2_PERMISSION_KIND_MICROPHONE: return L"Microphone";
@@ -68,6 +113,22 @@ void Browser::command(int choice) {
     }
     auto* item = selected();
     switch (choice) {
+    case ImportPasswords: import_passwords(); break;
+    case FillSavedLogin: request_saved_login(); break;
+    case ShowExtensions: if (!launch_.private_mode) set_panel(Panel::Extensions); break;
+    case LoadExtension: load_extension(); break;
+    case InstallStoreExtension: install_store_extension(); break;
+    case BrowseExtensionStore: new_tab(L"https://chromewebstore.google.com/"); break;
+    case SetDefaultBrowser:
+        if (launch_.private_mode) break;
+        if (!register_browser()) {
+            status(L"Still couldn’t register as a web browser for this Windows account.");
+            break;
+        }
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
+        status(open_default_settings(window_) ? L"Choose Still for web links in Windows Default apps." :
+            L"Open Windows Settings → Apps → Default apps and choose Still.");
+        break;
     case Back:
         if (panel_ != Panel::None) set_panel(Panel::None);
         else if (item && item->view) item->view->GoBack();
@@ -362,6 +423,8 @@ void Browser::show_menu(int choice, POINT pt) {
         add(ShowHistory, L"History\tCtrl+H", launch_.private_mode ? MF_GRAYED : 0);
         add(ShowDownloads, L"Downloads\tCtrl+J");
         add(ShowPermissions, L"Site permissions");
+        if (!launch_.private_mode) add(FillSavedLogin, L"Fill saved login…");
+        if (!launch_.private_mode) add(ShowExtensions, L"Extensions");
         add(ShowFind, L"Find in page\tCtrl+F");
         separator();
         add(ToggleTabLayout, prefs_.horizontal_tabs ? L"Vertical tabs" : L"Horizontal tabs");
@@ -388,6 +451,11 @@ void Browser::set_panel(Panel panel) {
     if (fullscreen_) full_screen(false);
     hide_find();
     if (panel_ == Panel::Performance) KillTimer(window_, DashboardTimer);
+    if (panel_ == Panel::Extensions && !extensions_busy_) close_extensions();
+    if (panel == Panel::Extensions && !extensions_busy_) {
+        const auto* tab = selected();
+        store_extension_id_ = tab ? chrome_store_id(tab->url) : std::wstring{};
+    }
     panel_ = panel;
     panel_records_.clear();
     if (panel_ == Panel::Performance) {
@@ -405,9 +473,11 @@ void Browser::refresh_panel() {
     if (panel_ == Panel::Downloads && !store_) panel_records_ = private_downloads_;
     if (store_ && panel_ == Panel::Downloads) store_->list(Collection::Downloads);
     if (store_ && panel_ == Panel::History) store_->list(Collection::History);
+    if (panel_ == Panel::Extensions) refresh_extensions();
     refresh();
 }
 void Browser::panel_action(size_t index, bool secondary) {
+    if (panel_ == Panel::Extensions) { change_extension(index, secondary); return; }
     const auto collection = panel_;
     auto* records = &panel_records_;
     if (collection == Panel::Bookmarks) records = &bookmarks_;
@@ -454,6 +524,7 @@ void Browser::panel_action(size_t index, bool secondary) {
 
 std::vector<Row> Browser::rows() {
     using enum Panel;
+    if (panel_ == Extensions) return extension_rows();
     if (panel_ == Settings) {
         const wchar_t* themes[]{L"System", L"Light", L"Dark"};
         const wchar_t* gaming_levels[]{L"Gentle", L"Balanced", L"Aggressive"};
@@ -464,6 +535,11 @@ std::vector<Row> Browser::rows() {
                 launch_.private_mode ? 0 : ToggleTheme},
             {L"Tab layout", L"Place tabs in the sidebar or above the toolbar", prefs_.horizontal_tabs ? L"Horizontal" : L"Vertical", ToggleTabLayout},
             {L"Mica", L"Use the Windows title bar material when available", prefs_.mica ? L"On" : L"Off", ToggleMica},
+            {L"Quick add to default app", L"Choose Still for web links in Windows Settings", L"Open",
+                launch_.private_mode ? 0 : SetDefaultBrowser},
+            {L"Import passwords", L"Choose a Firefox passwords CSV", importing_passwords_ ? L"Importing…" : L"Import",
+                launch_.private_mode || importing_passwords_ ? 0 : ImportPasswords},
+            {L"Extensions", L"Load and manage unpacked browser extensions", L"Open", launch_.private_mode ? 0 : ShowExtensions},
             {L"Search engine", web_origin(search), L"Change", SearchEngine},
             {L"Tracker and ad blocking", L"Block requests to common third-party advertising hosts",
                 prefs_.blockers ? L"On" : L"Off", ToggleBlockers},
@@ -589,6 +665,7 @@ ChromeModel Browser::model() {
     case Panel::Permissions: m.header = L"Site permissions"; m.subheading = L"Allow and block decisions by website"; break;
     case Panel::Downloads: m.header = L"Downloads"; m.subheading = L"Download activity and saved files"; break;
     case Panel::Performance: m.header = L"Performance"; m.subheading = L"Live measurements for this browser profile"; break;
+    case Panel::Extensions: m.header = L"Extensions"; break;
     }
     if (panel_ != Panel::None) m.rows = rows();
     return m;

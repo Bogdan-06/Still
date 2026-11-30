@@ -113,7 +113,9 @@ void Store::run(fs::path directory) {
             "CREATE TABLE IF NOT EXISTS downloads(url TEXT PRIMARY KEY,label TEXT,detail INT);"
             "CREATE TABLE IF NOT EXISTS permissions(url TEXT,label TEXT,detail INT,PRIMARY KEY(url,detail));"
             "CREATE TABLE IF NOT EXISTS tuning(id INTEGER PRIMARY KEY CHECK(id=1),gaming INT,prewarm INT,games TEXT);"
-            "CREATE TABLE IF NOT EXISTS appearance(id INTEGER PRIMARY KEY CHECK(id=1),horizontal INT,collapsed INT,mica INT);");
+            "CREATE TABLE IF NOT EXISTS appearance(id INTEGER PRIMARY KEY CHECK(id=1),horizontal INT,collapsed INT,mica INT);"
+            "CREATE TABLE IF NOT EXISTS passwords(origin TEXT NOT NULL, username TEXT NOT NULL,"
+            " secret BLOB NOT NULL, PRIMARY KEY(origin,username)) WITHOUT ROWID;");
         StoreResult ready;
         ready.state = std::make_unique<LoadedState>(load_state(raw));
         deliver(std::move(ready));
@@ -210,6 +212,23 @@ void Store::list(Collection collection) {
         result.collection = collection;
         result.records = read_list(db, collection);
         result.has_collection = true;
+        deliver(std::move(result));
+    });
+}
+void Store::import_password_file(fs::path path) {
+    push([this, path = std::move(path)](sqlite3* db) {
+        StoreResult result;
+        result.password_import = import_passwords(db, path);
+        deliver(std::move(result));
+    });
+}
+void Store::find_passwords(std::wstring origin, uint64_t request) {
+    push([this, origin = std::move(origin), request](sqlite3* db) {
+        StoreResult result;
+        auto& lookup = result.password_lookup.emplace();
+        lookup.request = request;
+        try { lookup.accounts = lookup_passwords(db, origin); }
+        catch (...) { lookup.failed = true; }
         deliver(std::move(result));
     });
 }

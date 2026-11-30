@@ -9,19 +9,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     try {
         Launch launch;
         const auto args = arguments();
-        for (size_t i = 0; i < args.size(); ++i) {
-            if (args[i] == L"--private") launch.private_mode = true;
-            else if (args[i] == L"--profile" && i + 1 < args.size()) {
-                launch.explicit_profile = true;
-                launch.directory = fs::absolute(args[++i]).lexically_normal();
-            } else if (args[i] == L"--metrics" && i + 1 < args.size()) {
-                launch.metrics = fs::absolute(args[++i]);
-            } else if (args[i] == L"--background-views" && i + 1 < args.size()) {
-                const auto limit = args[++i];
-                if (limit.size() == 1 && limit.front() >= L'1' && limit.front() <= L'8')
-                    launch.background_views = static_cast<std::size_t>(limit.front() - L'0');
-            } else if (!(args[i].starts_with(L"--"))) {
-                launch.urls.push_back(args[i]);
+        if (!args.empty() && args.front() == L"--open-url") {
+            if (args.size() != 2 || !web_url(args[1])) return 1;
+            launch.urls.push_back(args[1]);
+        } else {
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (args[i] == L"--private") launch.private_mode = true;
+                else if (args[i] == L"--profile" && i + 1 < args.size()) {
+                    launch.explicit_profile = true;
+                    launch.directory = fs::absolute(args[++i]).lexically_normal();
+                } else if (args[i] == L"--metrics" && i + 1 < args.size()) {
+                    launch.metrics = fs::absolute(args[++i]);
+                } else if (args[i] == L"--background-views" && i + 1 < args.size()) {
+                    const auto limit = args[++i];
+                    if (limit.size() == 1 && limit.front() >= L'1' && limit.front() <= L'8')
+                        launch.background_views = static_cast<std::size_t>(limit.front() - L'0');
+                } else if (!(args[i].starts_with(L"--"))) {
+                    launch.urls.push_back(args[i]);
+                }
             }
         }
         if (launch.private_mode) {

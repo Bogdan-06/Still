@@ -1,6 +1,9 @@
 #include "browser.hpp"
 #include "chrome.hpp"
 #include "policy.hpp"
+#ifdef _MSC_VER
+#include <WebView2EnvironmentOptions.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cwchar>
@@ -85,8 +88,19 @@ void Browser::initialize_engine() {
             v5->add_BrowserProcessExited(exit.get(), &token);
         }
         schedule_views();
+        if (panel_ == Panel::Extensions) refresh_extensions();
     });
-    HRESULT result = create(nullptr, directory.c_str(), nullptr, complete.get());
+    Com<ICoreWebView2EnvironmentOptions> options;
+#ifdef _MSC_VER
+    if (!launch_.private_mode) {
+        auto settings = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
+        if (settings) {
+            settings->put_AreBrowserExtensionsEnabled(TRUE);
+            options = Com<ICoreWebView2EnvironmentOptions>(settings.Get());
+        }
+    }
+#endif
+    HRESULT result = create(nullptr, directory.c_str(), options.get(), complete.get());
     if (FAILED(result)) engine_error(result);
 }
 void Browser::engine_error(HRESULT hr) {
@@ -109,12 +123,14 @@ void Browser::recover_engine() {
     full_screen(false);
     for (auto& item : tabs_) close_view(item);
     ++environment_epoch_;
+    close_extensions();
     pending_creations_ = 0;
     web_profile_.reset();
     environment_.reset();
     if (engine_attempt_++ == 0) {
         status(L"Restarting the web engine…");
         if (auto* item = selected()) load_tab(*item);
+        if (panel_ == Panel::Extensions) refresh_extensions();
     } else {
         engine_error(E_ABORT);
     }
@@ -303,6 +319,7 @@ void Browser::close_view(Tab& item) {
     item.bounds = {};
 }
 void Browser::reset_document(Tab& item) {
+    item.document_ready = false;
     ++item.navigation;
     item.protected_document = false;
     item.next_probe = {};
@@ -392,6 +409,7 @@ void Browser::register_events(Tab& item) {
             item->loading = false;
             BOOL success{};
             args->get_IsSuccess(&success);
+            item->document_ready = success != FALSE;
             if (success && item->key.id == active_id_ && item->url != L"about:blank" && !first_navigation_ms_)
                 first_navigation_ms_ = elapsed_ms(start_);
             if (!success) {

@@ -1,5 +1,6 @@
 #pragma once
 #include "native.hpp"
+#include "passwords.hpp"
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -42,6 +43,8 @@ struct StoreResult {
     std::unique_ptr<LoadedState> state;
     Collection collection{};
     std::vector<Record> records;
+    std::optional<PasswordImport> password_import;
+    std::optional<PasswordLookup> password_lookup;
     bool has_collection{}, failed{};
 };
 
@@ -69,5 +72,7 @@ public:
     void put(Collection collection, Record record);
     void erase(Collection collection, std::wstring url, int detail = 0);
     void clear(Collection collection);
+    void import_password_file(fs::path path);
+    void find_passwords(std::wstring origin, uint64_t request);
 };
 } // namespace still

@@ -243,6 +243,15 @@ void Browser::process_tasks() {
 }
 void Browser::read_store() {
     for (auto& result : store_->results()) {
+        if (auto& imported = result.password_import) {
+            importing_passwords_ = false;
+            if (imported->invalid_file) status(L"Choose a valid Firefox passwords CSV.");
+            else if (imported->failed) status(L"Still couldn’t save the imported passwords.");
+            else status(std::to_wstring(imported->added) + L" imported · " +
+                std::to_wstring(imported->existing) + L" already saved · " +
+                std::to_wstring(imported->skipped) + L" skipped");
+        }
+        if (auto& lookup = result.password_lookup) accept_saved_login(*lookup);
         if (result.failed) {
             if (!startup_complete_) {
                 startup_complete_ = true;
@@ -655,6 +664,7 @@ LRESULT Browser::message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         switch (wp) {
         case chrome_motion_timer: if (chrome_) chrome_->motion_tick(); break;
+        case store_extension_timer: finish_store_download(); break;
         case SaveTimer: KillTimer(window_, SaveTimer); save_session(); break;
         case PolicyTimer:
             KillTimer(window_, PolicyTimer);
@@ -704,6 +714,7 @@ void Browser::shutdown() {
     }
     downloads_.clear();
     for (auto& item : tabs_) close_view(item);
+    close_extensions();
     web_profile_.reset();
     environment_.reset();
     RemovePropW(window_, L"Still.Ready");

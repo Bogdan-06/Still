@@ -1,6 +1,8 @@
 #pragma once
 #include "store.hpp"
 #include "metrics.hpp"
+#include "chrome_store.hpp"
+#include <future>
 #include <deque>
 #include <functional>
 #include <optional>
@@ -13,6 +15,7 @@ inline constexpr UINT view_queue_message = WM_APP + 5;
 inline constexpr UINT pressure_message = WM_APP + 6;
 inline constexpr UINT game_focus_message = WM_APP + 7;
 inline constexpr UINT_PTR chrome_motion_timer = 13;
+inline constexpr UINT_PTR store_extension_timer = 14;
 
 enum Command : int {
     Back = 100, Forward, Reload, Stop, NewTab, CloseTab, ReopenTab, NextTab, PreviousTab,
@@ -23,10 +26,11 @@ enum Command : int {
     ToggleBlockers, ToggleRestore, SearchEngine, ClearList, DownloadFolder, ShowStatus,
     EditCustomSearch, SetGamingLevel, TogglePrewarm, EditGameList,
     ToggleSidebar, ToggleTabLayout, ToggleMica, TogglePinTab, TogglePinSite, CycleFocus, FocusTabMenu,
+    ImportPasswords, FillSavedLogin, SetDefaultBrowser, ShowExtensions, LoadExtension, InstallStoreExtension, BrowseExtensionStore,
     OpenPinned = 500, SelectTab = 1000, TabClose = 1500, TabMenu = 2000, PanelRow = 3000,
     PanelSecondary = 3500
 };
-enum class Panel { None, Bookmarks, History, Downloads, Permissions, Settings, Performance };
+enum class Panel { None, Bookmarks, History, Downloads, Permissions, Settings, Performance, Extensions };
 enum class ResourceState { Native, Unloaded, Starting, Active, Suspended };
 
 struct Launch {
@@ -50,7 +54,7 @@ struct Tab {
     Clock::time_point background_since{Clock::now()};
     Clock::time_point next_probe{};
     uint64_t navigation{};
-    bool loading{}, failed{}, keep_awake{}, pinned{}, protected_document{}, sleep_pending{}, probe_pending{},
+    bool loading{}, failed{}, document_ready{}, keep_awake{}, pinned{}, protected_document{}, sleep_pending{}, probe_pending{},
         controller_pending{}, guard_ready{}, resource_filters{}, focus_on_ready{}, visible{}, back{}, forward{};
 };
 struct Download {
@@ -83,6 +87,16 @@ class Browser {
         HWND window{};
         std::optional<std::pair<Sampling, ProcessSample>> result;
     };
+    struct LoginRequest {
+        ViewKey tab;
+        uint64_t navigation{}, id{};
+        std::wstring origin;
+    };
+    struct Extension {
+        Com<ICoreWebView2BrowserExtension> handle;
+        std::wstring name, id;
+        bool enabled{};
+    };
     Launch launch_;
     Clock::time_point start_;
     double visible_ms_{}, native_ready_ms_{}, first_chrome_paint_ms_{}, ready_ms_{};
@@ -91,6 +105,9 @@ class Browser {
     HWND window_{}, address_{}, find_edit_{};
     std::unique_ptr<Chrome> chrome_;
     std::unique_ptr<Store> store_;
+    std::optional<LoginRequest> login_request_;
+    uint64_t next_login_request_{};
+    bool importing_passwords_{}, choosing_login_{};
     Preferences prefs_;
     std::vector<Tab> tabs_;
     std::deque<Record> closed_tabs_;
@@ -99,6 +116,13 @@ class Browser {
     Module loader_;
     Com<ICoreWebView2Environment> environment_;
     Com<ICoreWebView2Profile> web_profile_;
+    Com<ICoreWebView2Controller> extension_controller_;
+    Com<ICoreWebView2Profile7> extension_profile_;
+    std::vector<Extension> extensions_;
+    uint64_t extensions_generation_{};
+    bool extensions_busy_{}, extension_context_pending_{};
+    std::wstring extension_status_, store_extension_id_;
+    std::future<std::shared_ptr<StoreExtensionPackage>> store_extension_job_;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     using Guard = std::weak_ptr<bool>;
     Guard guard() const { return alive_; }
@@ -147,6 +171,10 @@ private:
     bool make_controls();
     void boot();
     void read_store();
+    void import_passwords();
+    void request_saved_login();
+    void accept_saved_login(PasswordLookup& lookup);
+    Tab* login_tab(const LoginRequest& request);
     void post(std::function<void()> task);
     void process_tasks();
     void save_soon();
@@ -160,6 +188,14 @@ private:
     void start_queued_views();
     void create_view(Tab& tab);
     void configure_view(Tab& tab);
+    void refresh_extensions();
+    void close_extensions();
+    void install_store_extension();
+    void finish_store_download();
+    void load_extension();
+    void change_extension(size_t index, bool remove);
+    void finish_extension_change(HRESULT result, std::wstring success);
+    std::vector<Row> extension_rows() const;
     void apply_web_theme();
     void deliver_popup(Tab& tab);
     void close_view(Tab& tab);
